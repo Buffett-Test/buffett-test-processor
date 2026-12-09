@@ -1,0 +1,39 @@
+"""가짜 EvaluationEngine 자체 점검: python test_main.py"""
+from main import LargeRequest, SmallRequest, fake_small, get_job, small_evaluations, batch_selections
+
+META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-17T18:00:00+09:00",
+        "variant": "D0", "timeMode": "STRICT"}
+
+
+def small(company_id):
+    return SmallRequest(meta=META, companyId=company_id, evaluationId=f"EV-{company_id}",
+                        snapshotId=f"SN-{company_id}", snapshot={})
+
+
+# Small: 지표 5개, 상태가 기업마다 돌아감, 같은 evaluationId는 같은 jobId
+ids = [f"{i:06d}" for i in range(10)]
+results = [fake_small(small(c)) for c in ids]
+assert all(len(r["metrics"]) == 5 for r in results)
+assert len({r["comparability"]["status"] for r in results}) > 1
+first = small_evaluations(small("005930"))["jobId"]
+assert small_evaluations(small("005930"))["jobId"] == first
+assert get_job(first)["status"] == "COMPLETED"
+
+# Large: COMPLETED + COMPARABLE 앞의 최대 3곳이 후보, 집계 합계가 맞음
+entries = [{"companyId": r["companyId"], "expectedEvaluationId": r["evaluationId"],
+            "expectedSnapshotId": r["snapshotId"], "runStatus": "COMPLETED", "evaluation": r} for r in results]
+entries.append({"companyId": "999999", "expectedEvaluationId": "EV-999999", "expectedSnapshotId": "SN-999999",
+                "runStatus": "FAILED", "evaluation": None})
+job = batch_selections(LargeRequest(meta=META, selectionId="SEL-1", entries=entries))["jobId"]
+out = get_job(job)["result"]
+comparable = [r["companyId"] for r in results if r["comparability"]["status"] == "COMPARABLE"]
+assert [c["companyId"] for c in out["candidates"]] == comparable[:3]
+assert out["completion"] == "PARTIAL" and out["counts"]["failed"] == 1
+c = out["counts"]
+assert c["total"] == c["compared"] + sum(v for k, v in c.items() if k not in ("total", "compared", "selected"))
+
+# 빈 배치는 INVALID
+empty = get_job(batch_selections(LargeRequest(meta=META, selectionId="SEL-2", entries=[]))["jobId"])["result"]
+assert empty["completion"] == "INVALID" and not empty["publishable"]
+
+print("OK")

@@ -9,4 +9,6 @@ pip install -r requirements.txt
 GMS_KEY=... uvicorn main:app --reload --port 8000
 ```
 
+지금은 가짜 구현(M1)이다. `/v1/small-evaluations`, `/v1/batch-selections`, `/v1/jobs/{jobId}`가 LLM 없이 고정 JSON을 돌려주고, 작업은 접수 즉시 `COMPLETED`가 된다. 자체 점검은 `python test_main.py`.
+
 전체 실행은 `buffett-test-backend`의 `docker compose up --build`.
