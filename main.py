@@ -101,7 +101,7 @@ def fake_large(req: LargeRequest) -> dict:
     if not req.entries:
         completion, batch_result = "INVALID", "INVALID_INPUT"
     else:
-        completion = "PARTIAL" if failed or not_evaluated else "FULL"
+        completion = "PARTIAL" if failed or not_evaluated or count("REVIEW_REQUIRED") else "FULL"
         batch_result = "SELECTED" if picked else "NO_COMPARABLE"
 
     return {
@@ -110,7 +110,8 @@ def fake_large(req: LargeRequest) -> dict:
         "completion": completion,
         "batchResult": batch_result,
         "normalZeroCandidates": False,
-        "publishable": completion != "INVALID",
+        # 계약 v2 5절: 유효한 STRICT·FULL 배치에 후보 1~3곳일 때만 게시 가능
+        "publishable": req.meta.get("timeMode") == "STRICT" and completion == "FULL" and 1 <= len(picked) <= 3,
         "counts": {
             "total": len(req.entries), "compared": len(comparable), "selected": len(picked),
             "dataInsufficient": count("DATA_INSUFFICIENT"), "judgmentDeferred": count("JUDGMENT_DEFERRED"),

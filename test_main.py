@@ -29,6 +29,9 @@ out = get_job(job)["result"]
 comparable = [r["companyId"] for r in results if r["comparability"]["status"] == "COMPARABLE"]
 assert [c["companyId"] for c in out["candidates"]] == comparable[:3]
 assert out["completion"] == "PARTIAL" and out["counts"]["failed"] == 1
+assert not out["publishable"]  # PARTIAL은 내부 검토용
+full = get_job(batch_selections(LargeRequest(meta=META, selectionId="SEL-3", entries=entries[:-1]))["jobId"])["result"]
+assert full["completion"] == "FULL" and full["publishable"]
 c = out["counts"]
 assert c["total"] == c["compared"] + sum(v for k, v in c.items() if k not in ("total", "compared", "selected"))
 
