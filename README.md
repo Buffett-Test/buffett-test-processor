@@ -1,14 +1,55 @@
 # buffett-test-processor
 
-AI 워커(Python). LLM을 부르는 기능만 여기에 둔다: Small·Large 평가, 정기보고서 요약, 종목 라벨링, 뉴스 요약.
-평가 서비스가 REST로 부른다. API는 문서 저장소의 `docs/architecture/EvaluationEngine_API.md`를 따른다.
+Python AI 워커. 평가 서비스가 REST로 호출하며 API는 아키텍처 저장소의 `docs/architecture/EvaluationEngine_API.md`를 따른다. 현재 Small·Large는 가짜 모델을 실행한다. Processor는 접수 및 조회·복구용 상태와 결과를 보관한다. 공식 평가·선정·게시 이력은 Backend가 관리한다.
+
+## PostgreSQL 및 실행
+
+마이그레이션 권한으로 대상 PostgreSQL 19 데이터베이스에 한 번 적용한다. 다음 명령은 `PGHOST`·`PGDATABASE` 등 대상과 인증이 설정된 환경에서 실행한다.
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-GMS_KEY=... uvicorn main:app --reload --port 8000
+psql -X -v ON_ERROR_STOP=1 --single-transaction -f migrations/V001__processor_jobs.sql
 ```
 
-지금은 가짜 구현(M1)이다. `/v1/small-evaluations`, `/v1/batch-selections`, `/v1/jobs/{jobId}`가 LLM 없이 고정 JSON을 돌려주고, 작업은 접수 즉시 `COMPLETED`가 된다. 자체 점검은 `python test_main.py`.
+접속 전용 로그인 역할(예: `processor_app`)을 만들고 팀의 비밀 주입 방식으로 인증을 설정한다. 스키마와 테이블의 소유자는 마이그레이션 역할로 유지한다. 공유 DB `buffett`에서 런타임 역할에 부여할 권한은 아래와 같다.
 
-전체 실행은 `buffett-test-backend`의 `docker compose up --build`.
+```sql
+GRANT CONNECT ON DATABASE buffett TO processor_app;
+GRANT USAGE ON SCHEMA processor TO processor_app;
+GRANT SELECT, INSERT, UPDATE ON processor.jobs TO processor_app;
+```
+
+런타임 역할의 PostgreSQL 접속 문자열을 `PROCESSOR_DATABASE_URL`로 주입한 뒤 기존 venv에서 실행한다.
+
+```bash
+python -m pip install -r requirements.txt
+python -m uvicorn main:app --port 8000
+```
+
+접수 트랜잭션이 커밋되면 HTTP 202와 `jobId`를 반환한다. 호출 전 중단 작업은 기존 ID로 다시 실행하고 호출 시작 여부가 불명확하거나 결과를 잃은 작업은 `FAILED / LLM_RESULT_LOST`로 기록한다.
+
+## Backend 공유 환경 인계
+
+1. PostgreSQL 준비를 확인한 뒤 위 V001과 전용 역할 권한을 적용한다. 마이그레이션과 권한 부여를 마친 후 Processor를 기동한다. PostgreSQL의 `service_healthy`는 DB 접속 준비만 확인한다.
+2. Backend Compose의 `processor` 서비스에 `PROCESSOR_DATABASE_URL`을 비밀 설정으로 전달한다. 접속 대상은 `postgres:5432/buffett`, 계정은 Processor 전용 역할이다. 평가 서비스의 `PROCESSOR_URL`은 내부 주소 `http://processor:8000`을 사용한다. 연결 문자열은 커밋과 공유 로그에서 제외한다.
+3. Backend 담당자가 공유 테스트 환경에서 `docker compose up -d --build processor`로 기동한다. `GET /health`의 200은 HTTP 생존 확인이다. 가짜 Small·Large 요청을 각각 제출해 202와 `jobId`를 받고 `GET /v1/jobs/{jobId}`가 최종 결과를 반환하는지 확인한다. 같은 종류의 요청 ID로 같은 작업이 조회되는지, Processor 재시작 후 저장된 결과가 유지되는지도 확인한다. 계약용 JSON은 승인된 아키텍처 저장소의 `docs/architecture/examples/`를 참조한다.
+4. M1 공동 검증에서 Backend가 게시 조건을 독립적으로 재계산한다. 유효한 STRICT·FULL 후보 1~3개는 같은 `selectionId`의 리포트 링크가 붙는 게시, 정상 0개는 링크 없는 공지, PARTIAL은 게시 요청 차단을 증빙한다. 이 검증에는 Backend의 배치·게시·리포트 경로와 팀에서 승인한 테스트 채널이 필요하다.
+
+### 실행 관리자 연결 유실
+
+대기 관리자가 있으면 기존 DB 잠금 해제 후 작업을 인계할 수 있다. 단일 관리자의 DB 세션이 유실되면 관리자 스레드는 종료되지만 HTTP 프로세스는 계속 응답할 수 있다. 로컬에서 `/health` 200과 신규 요청 202를 재현했으며, 새 작업은 `QUEUED`에 머물렀다. 이 경우 `Processor runner stopped on a database error` 로그를 확인하고, DB 연결이 정상화되면 Backend 담당자가 `docker compose restart processor`로 복구한다. 기존 ID로 다시 조회해 대기 작업의 진행, 중단 작업의 상태, 완료 결과 보존을 확인한다.
+
+공유 Compose의 현재 Processor에는 재시작 정책이 없다. Docker 헬스체크는 상태를 표시하며 재시작 정책은 컨테이너 종료에 반응한다. 자동 복구가 필요하면 관리자 치명 오류를 애플리케이션의 실패 종료로 연결하고 Backend가 `restart: on-failure`를 적용한 뒤, 단일 관리자의 세션 유실에서 실제 재기동과 상태 복구를 함께 검증한다. 이 변경과 공유 환경 검증은 대기 중이다. [Compose 재시작 정책](https://docs.docker.com/reference/compose-file/services/#restart)
+
+## 로컬 검증
+
+`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `cd132848e664fc6d089ad7501d1bff04ee11ab16`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
+
+B01의 복구 검증은 별도의 `postgres:19` 컨테이너에서 실행한다. 테스트 전용 데이터베이스 `processor_b01_test`와 역할 `b01_owner`(마이그레이션 및 세션 종료를 수행하는 테스트 관리자), `b01_app`(위 런타임 권한)을 사용한다. 임시 데이터 디렉터리와 `127.0.0.1`의 별도 포트(5432 초과)를 사용한다. 마이그레이션 및 권한 적용 후 로컬 테스트 환경에만 각각 `PROCESSOR_TEST_ADMIN_DATABASE_URL`과 `PROCESSOR_TEST_DATABASE_URL`을 설정한다. URL은 해당 테스트 포트와 두 역할을 각각 명시한다.
+
+```bash
+python -B -m unittest discover -s tests -p test_job_recovery.py -q
+```
+
+격리 DB 설정이 빠져 검사가 스킵되면 B01 검증 증거로 사용할 수 없다.
+
+B01 로컬 승인 근거는 스모크 통과, 운영 계약 11건과 PostgreSQL 19.0 복구 7건 통과(필수 스킵 0건)다. 단일 관리자 장애에서 수동 재시작 복구도 로컬에서 확인했다. 공유 Compose 기동, 자동 재시작 및 M1의 게시·공지·차단 통합은 실행 대기 중이다.
