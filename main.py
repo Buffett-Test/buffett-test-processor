@@ -1,16 +1,42 @@
-import uuid
+from asyncio import to_thread
+from collections import Counter
+from contextlib import asynccontextmanager
+import os
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+import psycopg
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="buffett-test-processor")
+from jobs import JobRunner, PostgresJobs
 
-# ponytail: 메모리 저장. 재시작하면 작업이 사라짐. 실제 AI 연결(B06) 때 필요하면 DB로.
-JOBS: dict[str, dict] = {}
-JOB_BY_REQUEST_ID: dict[str, str] = {}
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    dsn = os.environ.get("PROCESSOR_DATABASE_URL")
+    if not dsn:
+        yield
+        return
+
+    jobs = PostgresJobs(dsn)
+    runner = JobRunner(jobs, execute_job)
+    application.state.jobs = jobs
+    runner.start()
+    try:
+        yield
+    finally:
+        application.state.jobs = None
+        await to_thread(runner.stop)
+
+
+app = FastAPI(title="buffett-test-processor", lifespan=lifespan)
+app.state.jobs = None
 
 FAKE_STATUSES = ["COMPARABLE", "COMPARABLE", "DATA_INSUFFICIENT", "JUDGMENT_DEFERRED", "MINIMUM_CONDITION_FAILED"]
 METRICS = ["PER", "PBR", "ROE", "FCF_YIELD", "NET_DEBT_TO_EBITDA"]
+FAKE_DEBT_CONDITION = "최신 공시 차입금 ÷ 자본총계가 10% 이하"
+FINANCIAL_ROW_PATH = "/sections/coreFinancials/rows/0"
+DEBT_FIELDS = ("borrowings", "totalEquity")
+COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
 
 
 class SmallRequest(BaseModel):
@@ -26,6 +52,7 @@ class LargeRequest(BaseModel):
     meta: dict
     selectionId: str
     entries: list[dict]
+    conditions: list[dict] = Field(default_factory=list)
 
 
 @app.get("/health")
@@ -33,8 +60,66 @@ def health():
     return {"status": "UP"}
 
 
+def applicable_conditions(conditions: list[dict], company_id: str) -> list[dict]:
+    return [condition for condition in conditions if condition.get("target") in ("ALL", company_id)]
+
+
+def fake_financial_evidence(snapshot: dict) -> tuple[dict, list[dict]]:
+    rows = snapshot.get("sections", {}).get("coreFinancials", {}).get("rows", [])
+    row = rows[0] if rows else {}
+    field_sources = snapshot.get("fieldSources", {})
+    known_sources = {source["sourceId"] for source in snapshot.get("sources", [])}
+    references = []
+    for field in DEBT_FIELDS:
+        if row.get(field) is None:
+            continue
+        path = f"{FINANCIAL_ROW_PATH}/{field}"
+        source_ids = field_sources.get(path, field_sources.get(FINANCIAL_ROW_PATH, []))
+        references.extend({"sourceId": source_id, "path": path}
+                          for source_id in source_ids if source_id in known_sources)
+    return row, references
+
+
+def fake_condition_checks(req: SmallRequest, row: dict, references: list[dict]) -> list[dict]:
+    # Only the debt-ratio example has a deterministic rule in the fake engine.
+    referenced_fields = {ref["path"].rsplit("/", 1)[-1] for ref in references}
+    borrowings, equity = (row.get(field) for field in DEBT_FIELDS)
+    can_check_debt = (
+        referenced_fields == set(DEBT_FIELDS)
+        and req.snapshot.get("basis", {}).get("consolidation") == "CONSOLIDATED"
+        and type(borrowings) is int and borrowings >= 0
+        and type(equity) is int and equity > 0
+    )
+    checks = []
+    for condition in applicable_conditions(req.conditions, req.companyId):
+        result = "INSUFFICIENT"
+        if can_check_debt and condition.get("criterion") == FAKE_DEBT_CONDITION:
+            result = "MET" if borrowings * 10 <= equity else "VIOLATED"
+        checks.append({
+            "conditionId": condition.get("conditionId"),
+            "result": result,
+            "evidenceIds": [] if result == "INSUFFICIENT" else ["E01"],
+        })
+    return checks
+
+
 def fake_small(req: SmallRequest) -> dict:
     status = FAKE_STATUSES[sum(map(ord, req.companyId)) % len(FAKE_STATUSES)]
+    row, references = fake_financial_evidence(req.snapshot)
+    condition_checks = fake_condition_checks(req, row, references)
+    results = {check["result"] for check in condition_checks}
+    if "VIOLATED" in results:
+        status = "MINIMUM_CONDITION_FAILED"
+    elif "INSUFFICIENT" in results:
+        status = "DATA_INSUFFICIENT"
+    referenced_paths = {ref["path"] for ref in references}
+    excerpt = ", ".join(
+        f"{field}: {row[field]}" for field in DEBT_FIELDS
+        if f"{FINANCIAL_ROW_PATH}/{field}" in referenced_paths
+    )
+    period = row.get("period")
+    unit = req.snapshot.get("basis", {}).get("amountUnit")
+    period_unit = " · ".join(part for part in (period, unit) if part)
     return {
         "meta": req.meta,
         "companyId": req.companyId,
@@ -66,57 +151,103 @@ def fake_small(req: SmallRequest) -> dict:
             "timeStatus": "VERIFIED",
             "reason": "가짜 응답",
             "keyUncertainty": "가짜 응답",
-            "conditionChecks": [
-                {"conditionId": c.get("conditionId"), "result": "MET", "evidenceIds": ["E01"]}
-                for c in req.conditions
-            ],
+            "conditionChecks": condition_checks,
         },
         "evidence": [
-            {"id": "E01", "source": "가짜", "availability": "가짜", "periodUnit": "가짜", "excerpt": "가짜"}
+            {"id": "E01", "source": "스냅샷 재무", "availability": "스냅샷 출처 참조",
+             "periodUnit": period_unit or "일치하는 기간·단위 없음",
+             "excerpt": excerpt or "참조할 재무 값 없음",
+             "references": references}
         ],
         "run": {"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
     }
 
 
+def conditions_match(conditions: list[dict], evaluation: dict, company_id: str) -> bool:
+    expected_ids = {condition["conditionId"]
+                    for condition in applicable_conditions(conditions, company_id)}
+    comparability = evaluation.get("comparability") or {}
+    checks = comparability.get("conditionChecks") or []
+    if len(checks) != len(expected_ids) or {check.get("conditionId") for check in checks} != expected_ids:
+        return False
+    if comparability.get("status") != "COMPARABLE":
+        return True
+    evidence_ids = {item.get("id") for item in evaluation.get("evidence", []) if item.get("references")}
+    return all(
+        check.get("result") == "MET"
+        and check.get("evidenceIds")
+        and set(check["evidenceIds"]) <= evidence_ids
+        for check in checks
+    )
+
+
 def fake_large(req: LargeRequest) -> dict:
-    comparable, not_compared = [], []
-    for e in req.entries:
-        ev = e.get("evaluation") or {}
-        status = (ev.get("comparability") or {}).get("status")
-        if e.get("runStatus") == "COMPLETED" and status == "COMPARABLE":
+    condition_ids = [condition.get("conditionId") for condition in req.conditions]
+    valid_conditions = (
+        all(isinstance(condition_id, str) and condition_id for condition_id in condition_ids)
+        and len(set(condition_ids)) == len(condition_ids)
+    )
+    entries = req.entries if valid_conditions else []
+    comparable, eligible, not_compared = [], [], []
+    for e in entries:
+        run_status = e.get("runStatus")
+        evaluation = e.get("evaluation")
+        if not isinstance(evaluation, dict):
+            evaluation = {}
+        status = (evaluation.get("comparability") or {}).get("status")
+        price = (evaluation.get("valuation") or {}).get("priceAttractiveness")
+        if run_status != "COMPLETED":
+            status = run_status
+        elif (
+            status not in FAKE_STATUSES
+            or (status == "COMPARABLE" and price not in COMPARABLE_PRICE_GRADES)
+            or not conditions_match(req.conditions, evaluation, e.get("companyId"))
+        ):
+            status = "REVIEW_REQUIRED"
+
+        if status == "COMPARABLE":
             comparable.append(e)
+            if price in ("ATTRACTIVE", "MIXED"):
+                eligible.append(e)
         else:
-            run_status = e.get("runStatus")
             not_compared.append({
                 "companyId": e.get("companyId"),
                 "evaluationId": e.get("expectedEvaluationId") if run_status == "COMPLETED" else None,
-                "status": status if run_status == "COMPLETED" else run_status,
-                "reason": "가짜 응답",
+                "status": status,
+                "reason": e.get("reviewReason") or "가짜 응답",
             })
 
-    picked = comparable[:3]
-    count = lambda s: sum(1 for n in not_compared if n["status"] == s)
-    failed, not_evaluated = count("FAILED"), count("NOT_EVALUATED")
+    picked = eligible[:3]
+    counts = Counter(item["status"] for item in not_compared)
+    failed, not_evaluated = counts["FAILED"], counts["NOT_EVALUATED"]
 
-    if not req.entries:
+    if not entries:
         completion, batch_result = "INVALID", "INVALID_INPUT"
     else:
-        completion = "PARTIAL" if failed or not_evaluated or count("REVIEW_REQUIRED") else "FULL"
-        batch_result = "SELECTED" if picked else "NO_COMPARABLE"
+        completion = "PARTIAL" if failed or not_evaluated or counts["REVIEW_REQUIRED"] else "FULL"
+        if picked:
+            batch_result = "SELECTED"
+        elif comparable:
+            batch_result = "NO_CANDIDATES_AMONG_COMPARED"
+        else:
+            batch_result = "NO_COMPARABLE"
 
+    strict_full = req.meta.get("timeMode") == "STRICT" and completion == "FULL"
     return {
         "meta": req.meta,
         "selectionId": req.selectionId,
         "completion": completion,
         "batchResult": batch_result,
-        "normalZeroCandidates": False,
-        # 계약 v2 5절: 유효한 STRICT·FULL 배치에 후보 1~3곳일 때만 게시 가능
-        "publishable": req.meta.get("timeMode") == "STRICT" and completion == "FULL" and 1 <= len(picked) <= 3,
+        "normalZeroCandidates": (
+            strict_full and batch_result == "NO_CANDIDATES_AMONG_COMPARED"
+            and not counts["DATA_INSUFFICIENT"] and not counts["JUDGMENT_DEFERRED"]
+        ),
+        "publishable": strict_full and bool(picked),
         "counts": {
-            "total": len(req.entries), "compared": len(comparable), "selected": len(picked),
-            "dataInsufficient": count("DATA_INSUFFICIENT"), "judgmentDeferred": count("JUDGMENT_DEFERRED"),
-            "minimumConditionFailed": count("MINIMUM_CONDITION_FAILED"),
-            "failed": failed, "notEvaluated": not_evaluated, "reviewRequired": count("REVIEW_REQUIRED"),
+            "total": len(entries), "compared": len(comparable), "selected": len(picked),
+            "dataInsufficient": counts["DATA_INSUFFICIENT"], "judgmentDeferred": counts["JUDGMENT_DEFERRED"],
+            "minimumConditionFailed": counts["MINIMUM_CONDITION_FAILED"],
+            "failed": failed, "notEvaluated": not_evaluated, "reviewRequired": counts["REVIEW_REQUIRED"],
         },
         "summaryReason": "가짜 응답",
         "candidates": [
@@ -137,27 +268,45 @@ def fake_large(req: LargeRequest) -> dict:
     }
 
 
-def submit(request_id: str, make_result) -> dict:
-    # 같은 evaluationId·selectionId면 기존 jobId를 돌려준다 (중복 방지)
-    if request_id not in JOB_BY_REQUEST_ID:
-        job_id = str(uuid.uuid4())
-        JOBS[job_id] = {"jobId": job_id, "status": "COMPLETED", "result": make_result(), "error": None}
-        JOB_BY_REQUEST_ID[request_id] = job_id
-    return {"jobId": JOB_BY_REQUEST_ID[request_id]}
+def execute_job(kind: str, payload: dict) -> dict:
+    if kind == "small":
+        return fake_small(SmallRequest.model_validate(payload))
+    return fake_large(LargeRequest.model_validate(payload))
+
+
+def configured_jobs() -> PostgresJobs:
+    jobs = app.state.jobs
+    if jobs is None:
+        raise HTTPException(503, "job database unavailable")
+    return jobs
+
+
+def submit(kind: str, request_id: str, payload: dict, *, error: dict | None = None) -> dict:
+    try:
+        return configured_jobs().submit(kind, request_id, payload, error=error)
+    except psycopg.Error:
+        raise HTTPException(503, "job database unavailable") from None
 
 
 @app.post("/v1/small-evaluations", status_code=202)
 def small_evaluations(req: SmallRequest):
-    return submit(req.evaluationId, lambda: fake_small(req))
+    return submit("small", req.evaluationId, req.model_dump(mode="json"))
 
 
 @app.post("/v1/batch-selections", status_code=202)
 def batch_selections(req: LargeRequest):
-    return submit(req.selectionId, lambda: fake_large(req))
+    error = None
+    if not req.entries:
+        error = {"code": "INPUT_INVALID", "message": "entries가 비어 있습니다"}
+    return submit("large", req.selectionId, req.model_dump(mode="json"), error=error)
 
 
 @app.get("/v1/jobs/{job_id}")
 def get_job(job_id: str):
-    if job_id not in JOBS:
+    try:
+        job = configured_jobs().get(job_id)
+    except psycopg.Error:
+        raise HTTPException(503, "job database unavailable") from None
+    if job is None:
         raise HTTPException(404, "job not found")
-    return JOBS[job_id]
+    return job
