@@ -18,7 +18,8 @@ async def lifespan(application: FastAPI):
         return
 
     jobs = PostgresJobs(dsn)
-    runner = JobRunner(jobs, execute_job)
+    # At most five model calls at once; lower it to respect the model's rate limit.
+    runner = JobRunner(jobs, execute_job, int(os.environ.get("PROCESSOR_CONCURRENCY", JobRunner.MAX_CONCURRENCY)))
     application.state.jobs = jobs
     runner.start()
     try:

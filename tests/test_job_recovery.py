@@ -256,6 +256,55 @@ class JobRecoveryTests(unittest.TestCase):
             self.assertEqual(self.job(second, job_id), record)
         self.assertFalse((second.path / "calls").exists())
 
+    def calls(self, worker):
+        path = worker.path / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_runs_at_most_five_model_calls_at_once(self):
+        worker = self.start("hold")
+        request_ids = [f"{self.prefix}parallel-{index}" for index in range(6)]
+        job_ids = [self.submit(worker, SMALL, small(request_id)) for request_id in request_ids]
+        self.wait_for(lambda: len(self.calls(worker)) == 5, "five model calls in flight")
+        # Longer than the runner poll interval: the sixth job must stay queued while five calls are held.
+        sleep(2.5)
+        self.assertEqual(len(self.calls(worker)), 5)
+        self.assertEqual(self.query(
+            "SELECT count(*) FILTER (WHERE status = 'RUNNING' AND call_started_at IS NOT NULL), "
+            "count(*) FILTER (WHERE status = 'QUEUED') FROM processor.jobs WHERE left(request_id, %s) = %s",
+            (len(self.prefix), self.prefix),
+        ), (5, 1))
+        (worker.path / "release").touch()
+        for job_id in job_ids:
+            self.assertEqual(self.terminal(worker, job_id)["status"], "COMPLETED")
+        self.assertEqual(sorted(self.calls(worker)), sorted(request_ids))
+
+    def test_restart_marks_every_started_concurrent_call_lost_without_replay(self):
+        first = self.start("hold")
+        request_ids = [f"{self.prefix}inflight-{index}" for index in range(3)]
+        job_ids = [self.submit(first, SMALL, small(request_id)) for request_id in request_ids]
+        self.wait_for(lambda: len(self.calls(first)) == 3, "three model calls in flight")
+        first.stop()
+        second = self.start()
+        for job_id in job_ids:
+            self.assert_lost(second, job_id)
+        self.assertEqual(self.calls(second), [])
+
+    def test_lock_loss_fences_every_late_concurrent_result(self):
+        old = self.start("hold")
+        request_ids = [f"{self.prefix}fenced-{index}" for index in range(2)]
+        job_ids = [self.submit(old, SMALL, small(request_id)) for request_id in request_ids]
+        self.wait_for(lambda: len(self.calls(old)) == 2, "two model calls in flight")
+        pid = int((old.path / "db-pid").read_text())
+        owner = self.start()
+        self.assertEqual(self.query("SELECT pg_terminate_backend(%s, 3000)", (pid,)), (True,))
+        lost = [self.assert_lost(owner, job_id) for job_id in job_ids]
+        (old.path / "release").touch()
+        self.wait_for(lambda: (old.path / "returned").exists(), "late fake model responses")
+        self.wait_for(lambda: (old.path / "runner-ended").exists(), "old runner to stop after losing its session")
+        sleep(1)
+        self.assertEqual([self.job(owner, job_id) for job_id in job_ids], lost)
+        self.assertEqual(self.calls(owner), [])
+
     def test_lock_loss_fences_late_worker_result_and_further_work(self):
         old = self.start("calling")
         lost_id = self.submit(old, SMALL, small(self.prefix + "lost-lock"))
@@ -314,6 +363,9 @@ def serve(path, mode):
             log.write(payload["evaluationId" if kind == "small" else "selectionId"] + "\n")
         if mode == "calling":
             pause()
+        if mode == "hold":
+            while not (path / "release").exists():
+                sleep(0.025)
         result = execute(kind, payload)
         (path / "returned").touch()
         return result

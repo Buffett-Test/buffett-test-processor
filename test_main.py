@@ -69,6 +69,17 @@ if __name__ == "__main__":
         assert empty["status"] == "FAILED" and empty["result"] is None
         assert empty["error"]["code"] == "INPUT_INVALID"
 
+        # 동시 모델 호출 수는 1~5개만 허용한다.
+        from jobs import JobRunner
+        assert JobRunner(None, execute_job).concurrency == 5
+        for bad in (0, 6):
+            try:
+                JobRunner(None, execute_job, bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"concurrency {bad} must be rejected")
+
         # 가짜 CompanyLabeler: 표준 목록 안의 라벨 하나와 원문에 있는 인용
         label = company_labels(LabelRequest(requestId="LB-1", company={"name": "x"}, labelSet=["반도체", "기타"],
                                             evidence=[{"evidenceId": "E04", "text": "\n 회사는 반도체를 만든다\n"}]))
