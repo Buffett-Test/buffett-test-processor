@@ -2,7 +2,7 @@
 from unittest.mock import patch
 from uuid import uuid4
 
-from main import LargeRequest, SmallRequest, app, execute_job, fake_small, get_job, small_evaluations, batch_selections
+from main import LabelRequest, company_labels, LargeRequest, SmallRequest, app, execute_job, fake_small, get_job, small_evaluations, batch_selections
 
 META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-17T18:00:00+09:00",
         "variant": "D0", "timeMode": "STRICT"}
@@ -68,5 +68,11 @@ if __name__ == "__main__":
         empty = get_job(batch_selections(LargeRequest(meta=META, selectionId="SEL-2", entries=[]))["jobId"])
         assert empty["status"] == "FAILED" and empty["result"] is None
         assert empty["error"]["code"] == "INPUT_INVALID"
+
+        # 가짜 CompanyLabeler: 표준 목록 안의 라벨 하나와 원문에 있는 인용
+        label = company_labels(LabelRequest(requestId="LB-1", company={"name": "x"}, labelSet=["반도체", "기타"],
+                                            evidence=[{"evidenceId": "E04", "text": "\n 회사는 반도체를 만든다\n"}]))
+        seg = label["segments"][0]
+        assert seg["label"] == "기타" and seg["quote"] == " 회사는 반도체를 만든다" and seg["revenue"] is None
 
         print("OK")
