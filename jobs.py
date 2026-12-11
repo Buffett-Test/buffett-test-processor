@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 import logging
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from uuid import UUID, uuid4
 
 import psycopg
@@ -110,11 +110,26 @@ class PostgresJobs:
 
 
 class JobRunner:
-    def __init__(self, jobs: PostgresJobs, execute: Callable[[str, dict], dict]):
+    """Single execution manager per database with up to ``concurrency`` model calls in flight.
+
+    Every database write goes through the manager session that holds the advisory lock, one at a time. Only the
+    model calls run in parallel. If that session is lost, late results cannot be written and no new job is claimed;
+    the next manager records the started calls as ``LLM_RESULT_LOST``.
+    """
+
+    MAX_CONCURRENCY = 5
+
+    def __init__(self, jobs: PostgresJobs, execute: Callable[[str, dict], dict], concurrency: int = MAX_CONCURRENCY):
+        if not 1 <= concurrency <= self.MAX_CONCURRENCY:
+            raise ValueError(f"concurrency must be between 1 and {self.MAX_CONCURRENCY}")
         self.jobs = jobs
         self.execute = execute
+        self.concurrency = concurrency
         self.stopping = Event()
         self.thread = Thread(target=self.run, name="processor-job-runner", daemon=True)
+        self.database = Lock()
+        self.slots = BoundedSemaphore(concurrency)
+        self.failure: psycopg.Error | None = None
 
     def start(self):
         self.thread.start()
@@ -139,22 +154,44 @@ class JobRunner:
 
     def run_jobs(self, connection):
         while not self.stopping.is_set():
-            job = self.jobs.claim(connection)
+            self.raise_failure()
+            # Wait for a free call slot before claiming, so a claimed job never waits in RUNNING.
+            if not self.slots.acquire(timeout=POLL_INTERVAL_SECONDS):
+                continue
+            try:
+                with self.database:
+                    job = self.jobs.claim(connection)
+                    if job is not None and (self.stopping.is_set()
+                                            or not self.jobs.mark_call_started(connection, job[0])):
+                        job = None
+            except BaseException:
+                self.slots.release()
+                raise
             if job is None:
+                self.slots.release()
                 self.stopping.wait(POLL_INTERVAL_SECONDS)
                 continue
-            job_id, kind, payload = job
-            if self.stopping.is_set() or not self.jobs.mark_call_started(connection, job_id):
-                continue
-
             # The marker is committed. Model work does not hold a transaction open.
+            Thread(target=self.call, args=(connection, *job), name=f"processor-call-{job[0]}", daemon=True).start()
+        self.raise_failure()
+
+    def call(self, connection, job_id, kind, payload):
+        try:
             try:
-                result = self.execute(kind, payload)
+                result, error = self.execute(kind, payload), None
             except Exception as exc:
                 LOGGER.error("Processor fake evaluator failed (%s)", type(exc).__name__)
-                self.jobs.finish(
-                    connection, job_id, result=None,
-                    error={"code": "OUTPUT_INVALID", "message": "Evaluation did not produce a result"},
-                )
-            else:
-                self.jobs.finish(connection, job_id, result=result, error=None)
+                result, error = None, {"code": "OUTPUT_INVALID", "message": "Evaluation did not produce a result"}
+            with self.database:
+                if self.failure is None:
+                    self.jobs.finish(connection, job_id, result=result, error=error)
+        except psycopg.Error as exc:
+            # The manager session is gone: stop claiming and let the next manager mark started calls lost.
+            self.failure = self.failure or exc
+            self.stopping.set()
+        finally:
+            self.slots.release()
+
+    def raise_failure(self):
+        if self.failure is not None:
+            raise self.failure

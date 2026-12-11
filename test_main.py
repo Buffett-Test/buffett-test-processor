@@ -69,4 +69,15 @@ if __name__ == "__main__":
         assert empty["status"] == "FAILED" and empty["result"] is None
         assert empty["error"]["code"] == "INPUT_INVALID"
 
+        # 동시 모델 호출 수는 1~5개만 허용한다.
+        from jobs import JobRunner
+        assert JobRunner(None, execute_job).concurrency == 5
+        for bad in (0, 6):
+            try:
+                JobRunner(None, execute_job, bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"concurrency {bad} must be rejected")
+
         print("OK")
