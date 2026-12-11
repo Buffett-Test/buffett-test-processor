@@ -33,7 +33,7 @@ app = FastAPI(title="buffett-test-processor", lifespan=lifespan)
 app.state.jobs = None
 
 FAKE_STATUSES = ["COMPARABLE", "COMPARABLE", "DATA_INSUFFICIENT", "JUDGMENT_DEFERRED", "MINIMUM_CONDITION_FAILED"]
-METRICS = ["PER", "PBR", "ROE", "FCF_YIELD", "NET_DEBT_TO_EBITDA"]
+METRICS = ["PER", "PBR", "ROE", "FCF_YIELD"]
 FAKE_DEBT_CONDITION = "최신 공시 차입금 ÷ 자본총계가 10% 이하"
 FINANCIAL_ROW_PATH = "/sections/coreFinancials/rows/0"
 DEBT_FIELDS = ("borrowings", "totalEquity")
