@@ -311,3 +311,24 @@ def get_job(job_id: str):
     if job is None:
         raise HTTPException(404, "job not found")
     return job
+
+
+class LabelRequest(BaseModel):
+    requestId: str
+    company: dict
+    labelSet: list[str] = Field(min_length=1)
+    evidence: list[dict] = Field(min_length=1)
+
+
+@app.post("/v1/company-labels")
+def company_labels(req: LabelRequest):
+    """가짜 CompanyLabeler(CompanyLabeler API 초안). 매출 숫자 없이 '기타' 하나를 원문 첫 줄 인용과 함께 준다."""
+    first = req.evidence[0]
+    quote = next((line for line in first.get("text", "").splitlines() if line.strip()), "")
+    label = "기타" if "기타" in req.labelSet else req.labelSet[0]
+    return {
+        "segments": [{"label": label, "segmentName": req.company.get("name"), "revenue": None, "unit": None,
+                      "quote": quote, "evidenceId": first.get("evidenceId")}],
+        "rationale": "가짜 구현",
+        "run": {"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
+    }
