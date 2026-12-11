@@ -13,7 +13,7 @@ import main
 from test_main import InMemoryJobs
 
 
-APPROVED_COMMIT = "cd132848e664fc6d089ad7501d1bff04ee11ab16"
+APPROVED_COMMIT = "e6a3998b6f7e4313cb63792c142a1cc87a76c44a"
 EXAMPLES_PATH = "docs/architecture/examples"
 CONTRACT_DOCS = (
     "docs/architecture/EvaluationEngine_API.md",

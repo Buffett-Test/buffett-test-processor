@@ -46,7 +46,7 @@ python -m uvicorn main:app --port 8000
 
 ## 로컬 검증
 
-`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `cd132848e664fc6d089ad7501d1bff04ee11ab16`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
+`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `e6a3998b6f7e4313cb63792c142a1cc87a76c44a`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
 
 B01의 복구 검증은 별도의 `postgres:19` 컨테이너에서 실행한다. 테스트 전용 데이터베이스 `processor_b01_test`와 역할 `b01_owner`(마이그레이션 및 세션 종료를 수행하는 테스트 관리자), `b01_app`(위 런타임 권한)을 사용한다. 임시 데이터 디렉터리와 `127.0.0.1`의 별도 포트(5432 초과)를 사용한다. 마이그레이션 및 권한 적용 후 로컬 테스트 환경에만 각각 `PROCESSOR_TEST_ADMIN_DATABASE_URL`과 `PROCESSOR_TEST_DATABASE_URL`을 설정한다. URL은 해당 테스트 포트와 두 역할을 각각 명시한다.
 

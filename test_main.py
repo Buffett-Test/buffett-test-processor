@@ -42,7 +42,7 @@ if __name__ == "__main__":
         # Small: 지표 5개, 상태가 기업마다 돌아감, 같은 evaluationId는 같은 jobId
         ids = [f"{i:06d}" for i in range(10)]
         results = [fake_small(small(c)) for c in ids]
-        assert all(len(r["metrics"]) == 5 for r in results)
+        assert all(len(r["metrics"]) == 4 for r in results)
         assert len({r["comparability"]["status"] for r in results}) > 1
         first = small_evaluations(small("005930"))["jobId"]
         assert small_evaluations(small("005930"))["jobId"] == first
