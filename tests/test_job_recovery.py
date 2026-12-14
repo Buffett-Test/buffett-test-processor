@@ -22,7 +22,7 @@ from psycopg.types.json import Jsonb
 ROOT = Path(__file__).resolve().parents[1]
 SMALL = "/v1/small-evaluations"
 LARGE = "/v1/batch-selections"
-META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-17T18:00:00+09:00",
+META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-19T09:00:00+09:00",
         "variant": "D0", "timeMode": "STRICT"}
 
 

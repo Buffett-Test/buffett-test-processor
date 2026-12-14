@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from main import LabelRequest, company_labels, LargeRequest, SmallRequest, app, execute_job, fake_small, get_job, small_evaluations, batch_selections
 
-META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-17T18:00:00+09:00",
+META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-19T09:00:00+09:00",
         "variant": "D0", "timeMode": "STRICT"}
 
 
