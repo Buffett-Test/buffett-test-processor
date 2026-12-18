@@ -31,6 +31,12 @@ python -m uvicorn main:app --port 8000
 
 실행 관리자는 DB 전체에서 하나만 동작하지만, 그 안에서 모델 호출은 최대 5개까지 동시에 실행한다. 주간 Small 30건이 한 건씩 차례로 처리되지 않게 하기 위해서다. `PROCESSOR_CONCURRENCY`(기본 5, 1~5)로 줄일 수 있으며, 실제 모델의 호출 한도에 맞춘다. 작업 꺼내기·호출 시작 표시·결과 저장은 관리자 잠금을 쥔 세션 하나에서 차례로 실행하고, 모델 호출만 병렬로 돈다. 따라서 그 세션을 잃으면 진행 중이던 호출들의 늦은 결과는 하나도 기록되지 않고, 다음 관리자가 호출을 시작한 작업을 모두 `FAILED / LLM_RESULT_LOST`로 기록한다.
 
+### 종목 라벨링
+
+`POST /v1/company-labels`는 SSAFY GMS(Responses API, `gpt-6-luna`)를 동기로 부른다(CompanyLabeler API 초안, 결정 기록 37절). 키는 `GMS_KEY` 환경 변수로만 받고 로그에 남기지 않는다. 키가 없어도 서버는 뜨고 이 호출만 실패한다. 대기 시간 제한은 90초로, 데이터 서비스의 120초보다 짧다. 실패는 `{"error": {"code", "message"}}`로 준다: 키 없음·연결 실패·시간 초과는 `503 LLM_UNAVAILABLE`, 형식이 다른 LLM 출력은 `502 OUTPUT_INVALID`, 잘못된 요청은 `422 INPUT_INVALID`.
+
+이 호출은 작업 큐 밖이라 `PROCESSOR_CONCURRENCY`가 적용되지 않는다. 350곳 일괄 실행은 주간 평가(일요일 09:00) 시간대를 피한다.
+
 ## Backend 공유 환경 인계
 
 1. PostgreSQL 준비를 확인한 뒤 위 V001과 전용 역할 권한을 적용한다. 마이그레이션과 권한 부여를 마친 후 Processor를 기동한다. PostgreSQL의 `service_healthy`는 DB 접속 준비만 확인한다.
@@ -46,7 +52,7 @@ python -m uvicorn main:app --port 8000
 
 ## 로컬 검증
 
-`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `b841294e9021cb1043de8909a91df9e196997dcc`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
+`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 라벨링은 `python -B -m unittest discover -s tests -p test_company_labels.py -q`로 GMS 없이 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `b841294e9021cb1043de8909a91df9e196997dcc`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
 
 B01의 복구 검증은 별도의 `postgres:19` 컨테이너에서 실행한다. 테스트 전용 데이터베이스 `processor_b01_test`와 역할 `b01_owner`(마이그레이션 및 세션 종료를 수행하는 테스트 관리자), `b01_app`(위 런타임 권한)을 사용한다. 임시 데이터 디렉터리와 `127.0.0.1`의 별도 포트(5432 초과)를 사용한다. 마이그레이션 및 권한 적용 후 로컬 테스트 환경에만 각각 `PROCESSOR_TEST_ADMIN_DATABASE_URL`과 `PROCESSOR_TEST_DATABASE_URL`을 설정한다. URL은 해당 테스트 포트와 두 역할을 각각 명시한다.
 
