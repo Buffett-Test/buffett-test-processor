@@ -1,9 +1,15 @@
 from asyncio import to_thread
 from collections import Counter
 from contextlib import asynccontextmanager
+import json
 import os
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import psycopg
 from pydantic import BaseModel, Field
 
@@ -320,15 +326,104 @@ class LabelRequest(BaseModel):
     evidence: list[dict] = Field(min_length=1)
 
 
+GMS_URL = "https://gms.ssafy.io/gmsapi/api.openai.com/v1/responses"
+LABEL_MODEL = "gpt-6-luna"
+LABEL_PROMPT_VERSION = "labeler-v1"
+# 데이터 서비스는 120초를 기다린다. 그보다 먼저 LLM_UNAVAILABLE을 돌려준다.
+LABEL_TIMEOUT_SECONDS = 90
+LABEL_PROMPT = """너는 한국 상장사 정기보고서 발췌에서 사업 부문을 찾아 표준 라벨을 붙인다. 입력은 JSON(company, labelSet, evidence)이다.
+- 발췌에 나온 사업 부문마다 segments 항목을 하나 만든다. 부문 구분이 없으면 회사 전체를 한 부문으로 본다. 연결조정·내부거래 제거·합계 행은 부문이 아니다.
+- label은 labelSet 가운데 그 부문의 사업에 가장 맞는 것 하나다. 맞는 것이 없으면 "기타".
+- revenue와 unit은 그 부문의 매출(영업수익)을 원문에 적힌 그대로 옮긴다. 기간이 여럿이면 가장 최근 기간 값이다. 계산·합산·단위 변환을 하지 않는다. 찾지 못하면 둘 다 null.
+- quote는 원문 한 줄을 글자 그대로 복사한다. revenue가 있으면 그 숫자가 든 줄, 없으면 부문을 언급한 줄이다.
+- evidenceId는 quote를 가져온 발췌의 evidenceId다.
+- rationale에는 라벨을 그렇게 고른 근거를 두세 문장으로 적는다."""
+
+
+class LabelError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+@app.exception_handler(LabelError)
+async def label_error(request, exc: LabelError):
+    return JSONResponse(status_code=exc.status, content={"error": {"code": exc.code, "message": exc.message}})
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc: RequestValidationError):
+    # 라벨링만 계약 오류 형식으로 준다. 다른 경로는 FastAPI 기본 형식 그대로다.
+    if request.url.path == "/v1/company-labels":
+        return JSONResponse(status_code=422, content={"error": {"code": "INPUT_INVALID", "message": "요청이 CompanyLabeler 계약과 다릅니다"}})
+    return await request_validation_exception_handler(request, exc)
+
+
+def label_schema(labels: list[str], evidence_ids: list[str]) -> dict:
+    nullable = {"type": ["string", "null"]}
+    segment = {"type": "object", "additionalProperties": False,
+               "required": ["label", "segmentName", "revenue", "unit", "quote", "evidenceId"],
+               "properties": {"label": {"type": "string", "enum": labels}, "segmentName": {"type": "string"},
+                              "revenue": nullable, "unit": nullable, "quote": {"type": "string"},
+                              "evidenceId": {"type": "string", "enum": evidence_ids}}}
+    return {"type": "object", "additionalProperties": False, "required": ["segments", "rationale"],
+            "properties": {"segments": {"type": "array", "items": segment}, "rationale": {"type": "string"}}}
+
+
+def ask_gms(payload: dict) -> dict:
+    key = os.environ.get("GMS_KEY", "").strip()
+    if not key:
+        raise LabelError(503, "LLM_UNAVAILABLE", "GMS_KEY가 설정되지 않았습니다")
+    request = Request(GMS_URL, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
+                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    try:
+        # ponytail: 소켓 대기 시간 제한이라 응답이 조금씩 오면 더 걸릴 수 있다. Responses API는 끝난 뒤 한 번에 주므로 충분하다.
+        with urlopen(request, timeout=LABEL_TIMEOUT_SECONDS) as response:
+            result = json.load(response)
+    except HTTPError as exc:
+        exc.close()
+        raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: HTTP {exc.code}") from None
+    except (URLError, TimeoutError, OSError) as exc:
+        raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: {type(exc).__name__}") from None
+    except ValueError:
+        raise LabelError(503, "LLM_UNAVAILABLE", "GMS 응답이 JSON이 아닙니다") from None
+    if not isinstance(result, dict) or result.get("status") != "completed":
+        raise LabelError(503, "LLM_UNAVAILABLE", "GMS가 응답을 끝내지 못했습니다")
+    return result
+
+
+def output_text(result: dict) -> str:
+    parts = [part for message in result.get("output") or [] if isinstance(message, dict) and message.get("type") == "message"
+             for part in message.get("content") or [] if isinstance(part, dict)]
+    return "".join(part.get("text", "") for part in parts if part.get("type") == "output_text")
+
+
 @app.post("/v1/company-labels")
 def company_labels(req: LabelRequest):
-    """가짜 CompanyLabeler(CompanyLabeler API 초안). 매출 숫자 없이 '기타' 하나를 원문 첫 줄 인용과 함께 준다."""
-    first = req.evidence[0]
-    quote = next((line for line in first.get("text", "").splitlines() if line.strip()), "")
-    label = "기타" if "기타" in req.labelSet else req.labelSet[0]
+    """CompanyLabeler API 초안. 부문마다 표준 라벨 하나와 원문 매출 숫자를 LLM이 고른다. 비중·기업 유형은 데이터 서비스가 계산한다."""
+    labels = list(dict.fromkeys([*req.labelSet, "기타"]))
+    evidence_ids = list(dict.fromkeys(str(item.get("evidenceId")) for item in req.evidence))
+    payload = {
+        "model": LABEL_MODEL, "instructions": LABEL_PROMPT, "store": False,
+        "input": json.dumps({"company": req.company, "labelSet": labels, "evidence": req.evidence}, ensure_ascii=False),
+        "text": {"format": {"type": "json_schema", "name": "company_labels", "strict": True,
+                            "schema": label_schema(labels, evidence_ids)}},
+    }
+    result = ask_gms(payload)
+    try:
+        answer = json.loads(output_text(result))
+        segments, rationale = answer["segments"], answer["rationale"]
+        valid = isinstance(segments, list) and isinstance(rationale, str) and all(
+            isinstance(s, dict) and s.get("label") in labels and s.get("evidenceId") in evidence_ids
+            and isinstance(s.get("quote"), str) for s in segments)
+    except (ValueError, TypeError, KeyError):
+        valid = False
+    if not valid:
+        raise LabelError(502, "OUTPUT_INVALID", "LLM 출력이 계약 형식과 다릅니다")
+    usage = result.get("usage") or {}
     return {
-        "segments": [{"label": label, "segmentName": req.company.get("name"), "revenue": None, "unit": None,
-                      "quote": quote, "evidenceId": first.get("evidenceId")}],
-        "rationale": "가짜 구현",
-        "run": {"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
+        "segments": segments,
+        "rationale": rationale,
+        "run": {"model": LABEL_MODEL, "promptVersion": LABEL_PROMPT_VERSION,
+                "usage": {"inputTokens": usage.get("input_tokens", 0), "outputTokens": usage.get("output_tokens", 0)}},
     }
