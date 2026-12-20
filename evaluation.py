@@ -39,6 +39,7 @@ METRIC_UNITS = {"PER": ("MULTIPLE", "배"), "PBR": ("MULTIPLE", "배"), "ROE": (
 METRIC_EVIDENCE = {name: f"E{number:02d}" for number, name in enumerate(METRIC_UNITS, 1)}
 AVAILABILITY_METHODS = ("SOURCE_RECORD", "ARCHIVED_RESPONSE")
 COMPARABILITY = ("COMPARABLE", "DATA_INSUFFICIENT", "JUDGMENT_DEFERRED", "MINIMUM_CONDITION_FAILED")
+CONDITION_FIELDS = ("conditionId", "target", "criterion", "requiredEvidence")
 COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
 CITED_CANDIDATE_FIELDS = ("selectionReason", "priceBasis", "businessBasis", "keyRisks", "nextChecks")
 # Legal guideline §4. Words such as 매수청구권 and 매도가능증권 are ordinary accounting terms.
@@ -375,6 +376,14 @@ def applicable_conditions(conditions: list[dict], company_id: str) -> list[dict]
     return [condition for condition in conditions if condition.get("target") in ("ALL", company_id)]
 
 
+def valid_conditions(conditions) -> bool:
+    """Every condition has its four fields and a unique ID. One without a target would apply to nobody unnoticed."""
+    return (isinstance(conditions, list)
+            and all(isinstance(condition, dict) and all(isinstance(condition.get(key), str) and condition[key].strip()
+                                                        for key in CONDITION_FIELDS) for condition in conditions)
+            and len({condition["conditionId"] for condition in conditions}) == len(conditions))
+
+
 def small_texts(document: dict) -> dict[str, str | None]:
     return {**{f"valuation.{k}": v for k, v in document["valuation"].items() if k != "priceAttractiveness"},
             **{f"thesis.{k}": v for k, v in document["thesis"].items()},
@@ -481,6 +490,8 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
     if (cutoff is None or parse_time(snapshot.get("asOf")) != cutoff or snapshot.get("companyId") != company_id
             or snapshot.get("snapshotId") != payload["snapshotId"]):
         raise JobFailure("INPUT_INVALID", "스냅샷의 기업·스냅샷 ID 또는 마감이 요청과 다릅니다")
+    if not valid_conditions(payload.get("conditions") or []):
+        raise JobFailure("INPUT_INVALID", "승인 조건의 필드가 빠졌거나 ID가 중복됐습니다")
     facts, origins = citable_facts(snapshot, meta["asOf"])
     metrics, metric_paths = common_metrics(snapshot, facts)
     metric_ids = {METRIC_EVIDENCE[name] for name in metric_paths}
@@ -571,11 +582,61 @@ def conditions_match(conditions: list[dict], evaluation: dict, company_id: str) 
 
 
 def valid_batch(payload: dict) -> bool:
-    """Condition and company IDs are present and unique; otherwise the whole batch is INVALID_INPUT."""
-    groups = ([condition.get("conditionId") for condition in payload["conditions"]],
-              [entry.get("companyId") for entry in payload["entries"]])
-    return bool(payload["entries"]) and all(
-        all(isinstance(item, str) and item for item in group) and len(set(group)) == len(group) for group in groups)
+    """Complete conditions and present, unique company IDs; otherwise the whole batch is INVALID_INPUT."""
+    companies = [entry.get("companyId") for entry in payload["entries"]]
+    return (bool(companies) and valid_conditions(payload["conditions"])
+            and all(isinstance(item, str) and item for item in companies) and len(set(companies)) == len(companies))
+
+
+def same_meta(one, other) -> bool:
+    """Equal metadata; the cutoff may be written in another offset."""
+    if not isinstance(one, dict) or not isinstance(other, dict):
+        return False
+    return (parse_time(one.get("asOf")) == parse_time(other.get("asOf"))
+            and {**one, "asOf": None} == {**other, "asOf": None})
+
+
+def document_problem(entry: dict, meta: dict) -> str | None:
+    """Why a completed Small document cannot go to the Large model (evaluation contract v2 §4), or None."""
+    document = entry["evaluation"]
+    if (any(document.get(key) != entry.get(expected) for key, expected in (
+            ("companyId", "companyId"), ("evaluationId", "expectedEvaluationId"), ("snapshotId", "expectedSnapshotId")))
+            or not same_meta(document.get("meta"), meta)):
+        return "평가 문서의 기업·평가·스냅샷 ID 또는 기준 정보가 배치와 다름"
+    if not (all(isinstance(document.get(key), dict) for key in ("valuation", "thesis", "comparability"))
+            and all(isinstance(document.get(key), list) for key in ("metrics", "evidence"))):
+        return "평가 문서의 필수 항목이 빠짐"
+    comparability, linked = document["comparability"], set()
+    for item in document["evidence"]:
+        references = item.get("references") or []
+        if not all(isinstance(ref, dict) and isinstance(ref.get("sourceId"), str) and ref["sourceId"].strip()
+                   and isinstance(ref.get("path"), str) and ref["path"].startswith("/") for ref in references):
+            return f"근거 {item.get('id')}의 출처 참조에 sourceId 또는 path가 없음"
+        if references:
+            linked.add(item.get("id"))
+    comparable = comparability.get("status") == "COMPARABLE"
+    if comparable and not linked:
+        return "비교 가능으로 판정했지만 출처가 연결된 근거가 없음"
+    if comparable and meta.get("timeMode") == "STRICT" and comparability.get("timeStatus") != "VERIFIED":
+        return "비교 가능으로 판정했지만 시점 상태가 VERIFIED가 아님"
+    checks = comparability.get("conditionChecks") or []
+    violated = [check for check in checks if check.get("result") == "VIOLATED"]
+    if bool(violated) != (comparability.get("status") == "MINIMUM_CONDITION_FAILED"):
+        return "필수조건 점검 결과와 비교 상태가 서로 맞지 않음"
+    if any(not check.get("evidenceIds") or not set(check["evidenceIds"]) <= linked for check in violated):
+        return "필수조건 위반의 근거가 출처와 연결되지 않음"
+    return None
+
+
+def review_mismatched(payload: dict) -> dict:
+    """The batch with each document that fails the hand-over check replaced by its review reason."""
+    entries = []
+    for entry in payload["entries"]:
+        if entry.get("runStatus") == "COMPLETED" and isinstance(entry.get("evaluation"), dict):
+            if problem := document_problem(entry, payload["meta"]):
+                entry = {**entry, "evaluation": None, "reviewReason": problem}
+        entries.append(entry)
+    return {**payload, "entries": entries}
 
 
 def not_compared_row(entry: dict, status: str, reason: str) -> dict:
@@ -681,9 +742,9 @@ def large_problems(document: dict, evidence: dict[str, set[str]]) -> list[str]:
 
 def evaluate_large(payload: dict, conversation: Conversation) -> dict:
     if not valid_batch(payload):
-        return selection_result(payload, [], [], [], "입력 목록의 기업 또는 조건 ID가 없거나 중복됐다.", "없음",
+        return selection_result(payload, [], [], [], "입력 목록의 기업 ID나 승인 조건이 빠졌거나 중복됐다.", "없음",
                                 conversation.run(LARGE_PROMPT_VERSION))
-    comparable, not_compared = split_entries(payload)
+    comparable, not_compared = split_entries(review_mismatched(payload))
     if not comparable:
         return selection_result(payload, [], [], not_compared, "비교할 수 있는 기업이 없다.", "없음",
                                 conversation.run(LARGE_PROMPT_VERSION))

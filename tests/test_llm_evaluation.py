@@ -369,6 +369,75 @@ class LargeEvaluationTests(unittest.TestCase):
             result = evaluation.evaluate("large", request)
         self.assertEqual((result["completion"], result["batchResult"]), ("INVALID", "INVALID_INPUT"))
 
+    def test_a_document_that_does_not_match_its_entry_is_reviewed_not_compared(self):
+        def change(*keys, value):
+            def apply(evaluation):
+                target = evaluation
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = value
+            return apply
+
+        check = [{"conditionId": "C1", "result": "VIOLATED", "evidenceIds": ["E11"]}]
+        cases = {
+            "company": change("companyId", value="035420"),
+            "evaluation": change("evaluationId", value="EV-old"),
+            "snapshot": change("snapshotId", value="SN-old"),
+            "meta": change("meta", value={**META, "batchId": "2026-W50"}),
+            "time": change("comparability", "timeStatus", value="UNVERIFIED"),
+            "no evidence": change("evidence", value=[]),
+            "missing evidence": lambda evaluation: evaluation.pop("evidence"),
+            "missing thesis": lambda evaluation: evaluation.pop("thesis"),
+            "reference without a path": change("evidence", 0, "references", value=[{"sourceId": "S1"}]),
+            "reference without a source": change("evidence", 0, "references", value=[{"sourceId": "", "path": "/a"}]),
+            "failed without a violated condition": change("comparability", "status", value="MINIMUM_CONDITION_FAILED"),
+            "check for no approved condition": change("comparability", "conditionChecks", value=check),
+        }
+        for name, apply in cases.items():
+            with self.subTest(name):
+                request = large_request("005930", "000660")
+                apply(request["entries"][1]["evaluation"])
+                with gms(large_draft(["005930"])) as model:
+                    result = evaluation.evaluate("large", request)
+                self.assertEqual([(row["companyId"], row["status"]) for row in result["notCompared"]],
+                                 [("000660", "REVIEW_REQUIRED")])
+                self.assertEqual((result["completion"], result["counts"]["compared"]), ("PARTIAL", 1))
+                self.assertNotIn('"companyId":"000660"', model.sent[0]["input"])
+
+    def test_condition_results_must_rest_on_linked_evidence_before_large(self):
+        condition = {"conditionId": "C1", "target": "005930", "criterion": "매출이 있다", "requiredEvidence": "매출"}
+
+        def outcome(result, status, evidence_ids=("E11",), references=None):
+            request = large_request("005930", "000660")
+            request["conditions"] = [condition]
+            document = request["entries"][0]["evaluation"]
+            document["comparability"] |= {"status": status, "conditionChecks": [
+                {"conditionId": "C1", "result": result, "evidenceIds": list(evidence_ids)}]}
+            if references is not None:
+                next(item for item in document["evidence"] if item["id"] == "E11")["references"] = references
+            with gms(large_draft(["000660"] + ["005930"] * (status == "COMPARABLE"))):
+                rows = evaluation.evaluate("large", request)
+            return next((row["status"] for row in rows["notCompared"]), "COMPARED")
+
+        self.assertEqual(outcome("MET", "COMPARABLE"), "COMPARED")
+        self.assertEqual(outcome("VIOLATED", "MINIMUM_CONDITION_FAILED"), "MINIMUM_CONDITION_FAILED")
+        self.assertEqual(outcome("INSUFFICIENT", "DATA_INSUFFICIENT", ()), "DATA_INSUFFICIENT")
+        self.assertEqual(outcome("VIOLATED", "DATA_INSUFFICIENT"), "REVIEW_REQUIRED")
+        self.assertEqual(outcome("MET", "MINIMUM_CONDITION_FAILED"), "REVIEW_REQUIRED")
+        self.assertEqual(outcome("VIOLATED", "MINIMUM_CONDITION_FAILED", ("E99",)), "REVIEW_REQUIRED")
+        self.assertEqual(outcome("VIOLATED", "MINIMUM_CONDITION_FAILED", references=[{"path": "/a"}]), "REVIEW_REQUIRED")
+
+    def test_an_incomplete_condition_is_never_dropped_silently(self):
+        condition = {"conditionId": "C1", "target": "ALL", "criterion": "매출이 있다", "requiredEvidence": "매출"}
+        for key in condition:
+            with self.subTest(key):
+                broken = [{k: v for k, v in condition.items() if k != key}]
+                with gms() as model:
+                    result = evaluation.evaluate("large", {**large_request("005930"), "conditions": broken})
+                    with self.assertRaises(JobFailure) as caught:
+                        evaluation.evaluate("small", small_request(conditions=broken))
+                self.assertEqual((result["batchResult"], caught.exception.code, model.sent), ("INVALID_INPUT", "INPUT_INVALID", []))
+
     def test_invalid_selections_are_repaired_once(self):
         request = large_request("005930", "000660")
         good = large_draft(["005930"], ["000660"])
