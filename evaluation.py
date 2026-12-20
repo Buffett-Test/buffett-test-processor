@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 from socket import gaierror
+import textwrap
 from time import monotonic, sleep
 from typing import Literal
 from urllib.error import HTTPError, URLError
@@ -32,6 +33,7 @@ LARGE_MODEL = "gpt-6-sol"
 TIMEOUT_SECONDS = 300
 MAX_ATTEMPTS = 3  # Only for calls that were certainly not processed.
 MAX_WAIT_SECONDS = 60
+QUOTE_LENGTH = 300
 
 METRIC_UNITS = {"PER": ("MULTIPLE", "배"), "PBR": ("MULTIPLE", "배"), "ROE": ("RATIO", "%"), "FCF_YIELD": ("RATIO", "%")}
 METRIC_EVIDENCE = {name: f"E{number:02d}" for number, name in enumerate(METRIC_UNITS, 1)}
@@ -298,6 +300,47 @@ def common_metrics(snapshot: dict, facts: dict) -> tuple[list[dict], dict[str, s
     return metrics, paths
 
 
+def won(amount) -> str:
+    """An amount in 조 and 억 won, as the reports show it."""
+    total = int((Decimal(str(amount)) / 10**8).quantize(Decimal(1), ROUND_HALF_UP))
+    jo, eok = divmod(abs(total), 10**4)
+    return ("-" if total < 0 else "") + " ".join([f"{jo:,}조"] * bool(jo) + [f"{eok:,}억"] * bool(eok or not jo)) + "원"
+
+
+def metric_inputs(metric: dict, snapshot: dict, facts: dict, value) -> tuple[str, list[str]] | None:
+    """The formula with its amounts and their paths, or None unless they reproduce the provided value.
+
+    Large sees only the evidence, so without the amounts it cannot check a common metric.
+    """
+    rows = ((snapshot.get("sections") or {}).get("coreFinancials") or {}).get("rows") or []
+    years = {row.get("period"): index for index, row in enumerate(rows) if row.get("periodType") == "FY"}
+    name, period = metric["name"], metric["period"]
+    previous = f"FY{int(period[2:]) - 1}" if re.fullmatch(r"FY\d{4}", period) else None
+    own = (metric["scope"] or "").endswith("지배주주")
+    income, equity = ("netIncomeControlling", "equityControlling") if own else ("netIncome", "totalEquity")
+    cap_path = "/sections/valuation/marketCap"
+
+    def at(year, field):
+        return f"/sections/coreFinancials/rows/{years.get(year)}/{field}"
+
+    paths = {"PER": [cap_path, at(period, income)], "PBR": [cap_path, at(period, equity)],
+             "ROE": [at(period, income), at(previous, equity), at(period, equity)],
+             "FCF_YIELD": [at(period, "cfo"), at(period, "capex"), cap_path]}[name]
+    amounts = [facts.get(path) for path in paths]
+    if not all(isinstance(amount, (int, float)) for amount in amounts):
+        return None
+    a, b, c = (*amounts, None)[:3]
+    top, bottom = {"PER": lambda: (a, b), "PBR": lambda: (a, b), "ROE": lambda: (a, (b + c) / 2),
+                   "FCF_YIELD": lambda: (a - b, c)}[name]()
+    if not bottom or abs(top / bottom - value) > 2e-6:  # The snapshot rounds to six places.
+        return None
+    shown = [won(amount) for amount in amounts]
+    return {"PER": "시가총액 {} ÷ {period} 순이익 {}", "PBR": "시가총액 {} ÷ {period} 기말 자본 {}",
+            "ROE": "{period} 순이익 {} ÷ 기초 자본 {}과 기말 자본 {}의 평균",
+            "FCF_YIELD": "({period} 영업현금흐름 {} − 유형·무형자산 취득 {}) ÷ 시가총액 {}",
+            }[name].format(*shown, period=period), paths
+
+
 # Citations
 
 def split_citations(text: str) -> str:
@@ -397,11 +440,39 @@ def false_quotes(document: dict, facts: dict) -> list[dict]:
     return found
 
 
-def small_suggestions(document: dict, facts: dict) -> list[str]:
+def closest_passage(item: dict, facts: dict) -> str:
+    """The part of the source nearest to a false quote, so that the evidence still shows what the claim rests on."""
+    def pairs(text):
+        return Counter(word[i:i + 2] for word in re.findall(r"\w+", text) for i in range(len(word) - 1))
+
+    original = "\n".join(facts[path] for path in item["paths"])
+    pieces = [part for line in re.split(r"\n|(?<=[.!?])\s", original)
+              for part in textwrap.wrap(same_text(line), QUOTE_LENGTH, break_on_hyphens=False)]
+    wanted, common = set(pairs(item["excerpt"])), pairs(original)
+    best, best_score = "", -1.0
+    for start in range(len(pieces)):
+        for end in range(start + 1, len(pieces) + 1):
+            passage = " ".join(pieces[start:end])
+            if len(passage) > QUOTE_LENGTH:
+                break
+            # Letter pairs match through Korean particles; a pair found all over the source says little.
+            score = sum(1 / common[pair] for pair in wanted & set(pairs(passage)))
+            if score > best_score or (score == best_score and len(passage) < len(best)):
+                best, best_score = passage, score
+    if best_score <= 0:
+        best = same_text(original)[:QUOTE_LENGTH]
+    whole = same_text(original)
+    return ("" if whole.startswith(best) else "…") + best + ("" if whole.endswith(best) else "…")
+
+
+def small_suggestions(document: dict, facts: dict, metric_paths: dict[str, str]) -> list[str]:
     """Worth a repair call, but not a reason to fail the company."""
     quotes = [f"근거 {item['id']}의 excerpt가 원문과 다르다. 글자 그대로 복사한다." for item in false_quotes(document, facts)]
-    return quotes + [f"{field}에 투자 권유로 읽히는 표현이 있다: {match[0]}"
-                     for field, text in small_texts(document).items() if (match := ADVICE.search(text or ""))]
+    # The evaluation service recomputes a common metric only where its own evidence ID is cited.
+    restated = [f"근거 {item['id']}이 확정 지표 {name}를 다시 적었다. 그 값과 경로를 빼고 본문에서 [{METRIC_EVIDENCE[name]}]로 인용한다."
+                for item in document["evidence"] for name, path in metric_paths.items() if path in item["paths"]]
+    return quotes + restated + [f"{field}에 투자 권유로 읽히는 표현이 있다: {match[0]}"
+                                for field, text in small_texts(document).items() if (match := ADVICE.search(text or ""))]
 
 
 def evaluate_small(payload: dict, conversation: Conversation) -> dict:
@@ -427,7 +498,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
             return None, [SHAPE_PROBLEM], []
         document = rewrite(output.model_dump())
         drop_unused_evidence(document)
-        return document, small_problems(document, facts, metric_ids, conditions), small_suggestions(document, facts)
+        return document, small_problems(document, facts, metric_ids, conditions), small_suggestions(document, facts, metric_paths)
 
     def review(answer, problems):
         return conversation.ask(f"# 검증 입력\n\n{given}\n\n# 검증 대상 초안\n\n{answer}{failure_notes(problems)}")
@@ -446,11 +517,14 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         raise JobFailure("OUTPUT_INVALID" if document is None else "VERIFICATION_FAILED", " ".join(problems)[:500])
 
     for item in false_quotes(document, facts):
-        original = same_text(" ".join(facts[path] for path in item["paths"]))
-        item["excerpt"] = original[:300] + ("…" if len(original) > 300 else "")
-    cited = [{"id": METRIC_EVIDENCE[m["name"]], "paths": [metric_paths[m["name"]]],
-              "periodUnit": f"{m['period']} · {m['unit']}", "excerpt": f"{m['name']} {m['value']}{m['unit']} = {m['method']}"}
-             for m in metrics if m["name"] in metric_paths]
+        item["excerpt"] = closest_passage(item, facts)
+    cited = []
+    for m in metrics:
+        if path := metric_paths.get(m["name"]):
+            formula, inputs = metric_inputs(m, snapshot, facts, facts[path]) or (m["method"], [])
+            scope = f" ({m['scope']})" if m["scope"] else ""
+            cited.append({"id": METRIC_EVIDENCE[m["name"]], "paths": [path, *inputs], "periodUnit": f"{m['period']} · {m['unit']}",
+                          "excerpt": f"{m['name']} {m['value']}{m['unit']} = {formula}{scope}"})
     sources = {source["sourceId"]: source for source in reversed(snapshot["sources"])}
     evidence = []
     for item in cited + document["evidence"]:

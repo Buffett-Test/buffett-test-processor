@@ -184,6 +184,39 @@ class SmallEvaluationTests(unittest.TestCase):
         self.assertEqual((metrics["FCF_YIELD"]["valueType"], metrics["FCF_YIELD"]["method"]),
                          ("NOT_AVAILABLE", "설비투자액 없음"))
 
+    def test_metric_evidence_shows_the_inputs_only_when_they_reproduce_the_value(self):
+        def request(**changes):
+            made = small_request()
+            sections, sources = made["snapshot"]["sections"], made["snapshot"]["fieldSources"]
+            sections["valuation"]["marketCap"] = 2_704_921_730_720
+            for metric, value in zip(sections["valuation"]["annualMetrics"], (8.974316, 0.472601, 0.052986, 0.177626)):
+                metric["value"] = value
+            sections["valuation"]["annualMetrics"][3]["scope"] = "연결"
+            sections["coreFinancials"]["rows"] = [
+                {"period": "FY2025", "periodType": "FY", "revenue": 1000, "netIncomeControlling": 301_407_000_000,
+                 "equityControlling": 5_723_482_000_000, "cfo": 702_652_000_000, "capex": 222_187_000_000, **changes},
+                {"period": "FY2024", "periodType": "FY", "equityControlling": 5_653_383_000_000}]
+            sources["/sections/coreFinancials/rows/1"] = ["S1"]
+            return made
+
+        def evidence(made):
+            return {item["id"]: item for item in self.run_small(small_draft(), small_draft(), request=made)[0]["evidence"]}
+
+        shown = evidence(request())
+        self.assertEqual([shown[f"E0{n}"]["excerpt"] for n in range(1, 5)], [
+            "PER 8.97배 = 시가총액 2조 7,049억원 ÷ FY2025 순이익 3,014억원 (연결 지배주주)",
+            "PBR 0.47배 = 시가총액 2조 7,049억원 ÷ FY2025 기말 자본 5조 7,235억원 (연결 지배주주)",
+            "ROE 5.3% = FY2025 순이익 3,014억원 ÷ 기초 자본 5조 6,534억원과 기말 자본 5조 7,235억원의 평균 (연결 지배주주)",
+            "FCF_YIELD 17.76% = (FY2025 영업현금흐름 7,027억원 − 유형·무형자산 취득 2,222억원) ÷ 시가총액 2조 7,049억원 (연결)",
+        ])
+        self.assertIn({"sourceId": "S2", "path": "/sections/valuation/marketCap"}, shown["E01"]["references"])
+        self.assertIn({"sourceId": "S1", "path": "/sections/coreFinancials/rows/0/netIncomeControlling"}, shown["E01"]["references"])
+        for other in (999, None):
+            with self.subTest(net_income=other):
+                kept = evidence(request(netIncomeControlling=other))["E01"]
+                self.assertEqual(kept["excerpt"], "PER 8.97배 = 시가총액 ÷ 순이익 (연결 지배주주)")
+                self.assertEqual({ref["path"] for ref in kept["references"]}, {"/sections/valuation/annualMetrics/0/value"})
+
     def test_input_leaves_out_late_unmapped_and_news_fields(self):
         _, model = self.run_small(small_draft(), small_draft())
         text = model.sent[0]["input"]
@@ -239,6 +272,34 @@ class SmallEvaluationTests(unittest.TestCase):
         draft["evidence"][1]["excerpt"] = "없는 문장"
         result, _ = self.run_small(draft, draft, draft)
         self.assertEqual(result["evidence"][-1]["excerpt"], "당사는 반도체와 완제품을 판매한다.")
+
+    def test_a_false_quote_becomes_the_closest_passage_not_the_beginning(self):
+        original = ("담보로 제공된 자산의 내역은 다음과 같습니다.\n토지 | 50,236,252,553 | (주)우리은행 |\n" + "그 밖의 약정은 없습니다.\n" * 40
+                    + "사용이 제한된 예금의 내역은 다음과 같습니다.\n단기금융상품 | (주)하나은행 | 13,542,382,080 | 차입금 담보 |\n"
+                    + "소송은 없습니다.\n" * 40)
+        facts = {"/a": original}
+        item = {"id": "E11", "paths": ["/a"], "excerpt": "사용이 제한된 단기금융상품 135억원, 차입금 담보"}
+        quoted = evaluation.closest_passage(item, facts)
+        self.assertIn("단기금융상품 | (주)하나은행 | 13,542,382,080 | 차입금 담보", quoted)
+        self.assertNotIn("토지", quoted)
+        self.assertLessEqual(len(quoted), 302)
+        self.assertIn(quoted.strip("…"), evaluation.same_text(original))
+        # One long line without sentence ends is still searched to its end, and no overlap falls back to the beginning.
+        long = {"/a": "가나 " * 300 + "영업권 손상 " + "다라 " * 300}
+        self.assertIn("영업권 손상", evaluation.closest_passage({**item, "excerpt": "영업권의 손상"}, long))
+        self.assertTrue(evaluation.closest_passage({**item, "excerpt": "xyz"}, facts).startswith("담보로 제공된"))
+
+    def test_a_common_metric_restated_as_other_evidence_is_sent_back(self):
+        restated, fixed = small_draft(), small_draft()
+        restated["evidence"][0]["paths"].append("/sections/valuation/annualMetrics/2/value")
+        with gms(restated, restated, fixed) as calls:
+            evaluation.evaluate("small", small_request())
+        self.assertIn("근거 E11이 확정 지표 ROE", calls.sent[2]["input"])
+        # Wording, not a wrong fact: the company is kept when the repair does not help.
+        with gms(restated, restated, restated) as calls:
+            result = evaluation.evaluate("small", small_request())
+        self.assertEqual(3, len(calls.sent))
+        self.assertEqual("COMPARABLE", result["comparability"]["status"])
 
     def test_conditions_must_be_answered_and_agree_with_the_status(self):
         condition = {"conditionId": "C1", "target": "ALL", "criterion": "매출이 있다", "requiredEvidence": "매출"}
