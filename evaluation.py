@@ -295,6 +295,33 @@ def citable_facts(snapshot: dict, as_of: str) -> tuple[dict, dict]:
     return facts, origins
 
 
+REPORT_NAMES = {"FY": "사업보고서", "ANNUAL": "사업보고서", "H1": "반기보고서", "Q1": "1분기보고서", "Q3": "3분기보고서"}
+REPORT_MENTION = re.compile(r"(?:사업|분기|반기)\s*보고서")
+
+
+def report_name(source: dict) -> str | None:
+    """A periodic report as readers know it, or None when the source does not say which one it is."""
+    name, end = REPORT_NAMES.get(source.get("reportType")), source.get("periodEnd")
+    return f"{name}({end} 기준)" if source.get("kind") == "DART_REPORT" and name and end else None
+
+
+def excerpt_reports(facts: dict, origins: dict, sources: dict) -> dict[str, str]:
+    """The reports each text excerpt was taken from. The excerpts stand in for report summaries, unchanged."""
+    reports = {}
+    for path, value in facts.items():
+        if path.endswith(DOCUMENT_FIELDS) and isinstance(value, str):
+            names = [report_name(sources[source_id]) for source_id in origins[path]]
+            if names and all(names):
+                reports[path] = ", ".join(dict.fromkeys(names))
+    return reports
+
+
+def with_report(period_unit: str, report: str) -> str:
+    """The period label led by the report's name, in place of whatever report the model named."""
+    rest = [part.strip() for part in re.split(r"\s·\s", period_unit) if part.strip() and not REPORT_MENTION.search(part)]
+    return " · ".join([report, *rest])
+
+
 def split_valueless_rows(facts: dict) -> tuple[dict, list[str]]:
     """Facts without the list rows that hold only a period, and a label for each of those rows.
 
@@ -825,6 +852,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         facts, origins = citable_facts(snapshot, meta["asOf"])
         facts, missing = split_valueless_rows(facts)
         metrics, metric_paths = common_metrics(snapshot, facts)
+        reports = excerpt_reports(facts, origins, sources)
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
@@ -836,6 +864,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         "## 원본값 자동 발췌 가능 항목\n\n" + ", ".join([*FINANCIAL_FIELDS, "marketCap", "close", "screeningMetrics의 value·reason",
                                                      *(f"dividends의 {key}" for key in DIVIDEND_FIELDS)]),
         "## 값이 제공되지 않은 항목\n\n" + ("\n".join(missing) or "없음"),
+        "## 문장 자료의 출처\n\n" + ("\n".join(f"{path}: {report}" for path, report in reports.items()) or "없음"),
         "## 원본 자료\n\n" + "\n".join(f"{path} = {to_json(value)}" for path, value in facts.items()),
     ))
 
@@ -857,6 +886,9 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
                 item["excerpt"], item["periodUnit"] = rendered
                 written.add(item["id"])
                 continue
+            named = list(dict.fromkeys(reports[path] for path in item["paths"] if path in reports))
+            if named and item["periodUnit"].strip():
+                item["periodUnit"] = with_report(item["periodUnit"], ", ".join(named))
             item["excerpt"] = re.sub(r"^\s*원본값\s*[:：]\s*", "", item["excerpt"])
             if item["excerpt"].strip() == "원본값":
                 problems.append(f"근거 {item['id']}은 자동 발췌할 수 없다. 원본을 직접 인용한다.")
@@ -907,7 +939,8 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         used = [sources[source_id] for source_id in dict.fromkeys(ref["sourceId"] for ref in references)]
         evidence.append({
             "id": item["id"],
-            "source": ", ".join(" ".join(str(s[k]) for k in ("sourceId", "kind", "reportType") if s.get(k)) for s in used),
+            "source": ", ".join(f"{s['sourceId']} {report_name(s)}" if report_name(s) else
+                                " ".join(str(s[k]) for k in ("sourceId", "kind", "reportType") if s.get(k)) for s in used),
             "availability": ", ".join(f"{s['sourceId']} {s['availability']['availableBy']}까지 가용 확인" for s in used),
             "periodUnit": item["periodUnit"], "excerpt": item["excerpt"], "references": references,
         })
