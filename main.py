@@ -1,5 +1,4 @@
 from asyncio import to_thread
-from collections import Counter
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -15,11 +14,13 @@ from fastapi.responses import JSONResponse
 import psycopg
 from pydantic import BaseModel, Field
 
+from evaluation import applicable_conditions, evaluate, selection_result, split_entries, valid_batch
 from jobs import JobRunner, PostgresJobs
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    engine()  # Refuse to start with an unknown engine name.
     dsn = os.environ.get("PROCESSOR_DATABASE_URL")
     if not dsn:
         yield
@@ -45,7 +46,6 @@ METRICS = ["PER", "PBR", "ROE", "FCF_YIELD"]
 FAKE_DEBT_CONDITION = "최신 공시 차입금 ÷ 자본총계가 10% 이하"
 FINANCIAL_ROW_PATH = "/sections/coreFinancials/rows/0"
 DEBT_FIELDS = ("borrowings", "totalEquity")
-COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
 # M1-02 검증용(결정 기록 45절). 비우면 기존 가짜 엔진. NO_CANDIDATES: 모두 비교 가능·가격 매력 낮음(정상 0개),
 # PARTIAL: 기본 상태가 JUDGMENT_DEFERRED인 기업의 Small을 실패시킴(후보는 있으나 PARTIAL)
 FAKE_SCENARIOS = ("", "NO_CANDIDATES", "PARTIAL")
@@ -90,10 +90,6 @@ class LargeRequest(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "UP"}
-
-
-def applicable_conditions(conditions: list[dict], company_id: str) -> list[dict]:
-    return [condition for condition in conditions if condition.get("target") in ("ALL", company_id)]
 
 
 def fake_financial_evidence(snapshot: dict) -> tuple[dict, list[dict]]:
@@ -258,80 +254,13 @@ def fake_small(req: SmallRequest) -> dict:
     return result
 
 
-def conditions_match(conditions: list[dict], evaluation: dict, company_id: str) -> bool:
-    expected_ids = {condition["conditionId"]
-                    for condition in applicable_conditions(conditions, company_id)}
-    comparability = evaluation.get("comparability") or {}
-    checks = comparability.get("conditionChecks") or []
-    if len(checks) != len(expected_ids) or {check.get("conditionId") for check in checks} != expected_ids:
-        return False
-    if comparability.get("status") != "COMPARABLE":
-        return True
-    evidence_ids = {item.get("id") for item in evaluation.get("evidence", []) if item.get("references")}
-    return all(
-        check.get("result") == "MET"
-        and check.get("evidenceIds")
-        and set(check["evidenceIds"]) <= evidence_ids
-        for check in checks
-    )
-
-
 def fake_large(req: LargeRequest) -> dict:
-    condition_ids = [condition.get("conditionId") for condition in req.conditions]
-    valid_conditions = (
-        all(isinstance(condition_id, str) and condition_id for condition_id in condition_ids)
-        and len(set(condition_ids)) == len(condition_ids)
-    )
-    entries = req.entries if valid_conditions else []
-    comparable, eligible, not_compared = [], [], []
-    for e in entries:
-        run_status = e.get("runStatus")
-        evaluation = e.get("evaluation")
-        if not isinstance(evaluation, dict):
-            evaluation = {}
-        status = (evaluation.get("comparability") or {}).get("status")
-        price = (evaluation.get("valuation") or {}).get("priceAttractiveness")
-        if run_status != "COMPLETED":
-            status = run_status
-        elif (
-            status not in FAKE_STATUSES
-            or (status == "COMPARABLE" and price not in COMPARABLE_PRICE_GRADES)
-            or not conditions_match(req.conditions, evaluation, e.get("companyId"))
-        ):
-            status = "REVIEW_REQUIRED"
-
-        if status == "COMPARABLE":
-            comparable.append(e)
-            if price in ("ATTRACTIVE", "MIXED"):
-                eligible.append(e)
-        else:
-            not_compared.append({
-                "companyId": e.get("companyId"),
-                "evaluationId": e.get("expectedEvaluationId") if run_status == "COMPLETED" else None,
-                "status": status,
-                "reason": e.get("reviewReason") or "가짜 응답",
-            })
-
-    picked = eligible[:3]
-    counts = Counter(item["status"] for item in not_compared)
-    failed, not_evaluated = counts["FAILED"], counts["NOT_EVALUATED"]
-
-    if not entries:
-        completion, batch_result = "INVALID", "INVALID_INPUT"
-    else:
-        completion = "PARTIAL" if failed or not_evaluated or counts["REVIEW_REQUIRED"] else "FULL"
-        if picked:
-            batch_result = "SELECTED"
-        elif comparable:
-            batch_result = "NO_CANDIDATES_AMONG_COMPARED"
-        else:
-            batch_result = "NO_COMPARABLE"
-
-    strict_full = req.meta.get("timeMode") == "STRICT" and completion == "FULL"
+    payload = req.model_dump(mode="json")
+    comparable, not_compared = split_entries(payload) if valid_batch(payload) else ([], [])
+    picked = [e for e in comparable if e["evaluation"]["valuation"]["priceAttractiveness"] in ("ATTRACTIVE", "MIXED")][:3]
     candidates = []
     for e in picked:
-        company_id = e["companyId"]
-        evaluation = e.get("evaluation") or {}
+        company_id, evaluation = e["companyId"], e["evaluation"]
         text = gms_text(LARGE_TEXT_PROMPT, {"companyId": company_id, "valuation": evaluation.get("valuation"),
                                             "thesis": evaluation.get("thesis"), "evidence": evaluation.get("evidence")},
                         LARGE_TEXT_FIELDS)
@@ -343,36 +272,32 @@ def fake_large(req: LargeRequest) -> dict:
             row |= text
             row["selectionReason"] += f" [{company_id}/E01]"
         candidates.append(row)
-    return {
-        "meta": req.meta,
-        "selectionId": req.selectionId,
-        "completion": completion,
-        "batchResult": batch_result,
-        "normalZeroCandidates": (
-            strict_full and batch_result == "NO_CANDIDATES_AMONG_COMPARED"
-            and not counts["DATA_INSUFFICIENT"] and not counts["JUDGMENT_DEFERRED"]
-        ),
-        "publishable": strict_full and bool(picked),
-        "counts": {
-            "total": len(entries), "compared": len(comparable), "selected": len(picked),
-            "dataInsufficient": counts["DATA_INSUFFICIENT"], "judgmentDeferred": counts["JUDGMENT_DEFERRED"],
-            "minimumConditionFailed": counts["MINIMUM_CONDITION_FAILED"],
-            "failed": failed, "notEvaluated": not_evaluated, "reviewRequired": counts["REVIEW_REQUIRED"],
-        },
-        "summaryReason": "가짜 응답",
-        "candidates": candidates,
-        "verdicts": [
+    return selection_result(
+        payload,
+        verdicts=[
             {"companyId": e["companyId"], "evaluationId": e["expectedEvaluationId"],
              "verdict": "CANDIDATE" if e in picked else "NOT_APPLICABLE", "reason": "가짜 응답"}
             for e in comparable
         ],
-        "notCompared": not_compared,
-        "boundary": "가짜 응답",
-        "run": {"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
-    }
+        candidates=candidates,
+        not_compared=not_compared,
+        summary="가짜 응답",
+        boundary="가짜 응답",
+        run={"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
+    )
+
+
+def engine() -> str:
+    """``fake`` unless real model calls are turned on explicitly."""
+    name = os.environ.get("PROCESSOR_ENGINE") or "fake"
+    if name not in ("fake", "gms"):
+        raise ValueError("PROCESSOR_ENGINE must be fake or gms")
+    return name
 
 
 def execute_job(kind: str, payload: dict) -> dict:
+    if engine() == "gms":
+        return evaluate(kind, payload)
     if kind == "small":
         return fake_small(SmallRequest.model_validate(payload))
     return fake_large(LargeRequest.model_validate(payload))

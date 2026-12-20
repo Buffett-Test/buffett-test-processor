@@ -1,11 +1,11 @@
 """Offline ASGI contract checks for the current fake EvaluationEngine."""
 
-import hashlib
 import json
 import os
 from copy import deepcopy
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -25,55 +25,50 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 
 
 def load_approved_examples():
+    """Read the pinned contract from Git objects, independent of the checked-out files."""
     default_root = WORKSPACE.parent / "buffett-test-architecture"
     root = Path(os.environ.get("BUFFETT_CONTRACT_ROOT", default_root)).resolve()
     if not (root / ".git").exists():
-        raise ValueError("Set BUFFETT_CONTRACT_ROOT to the approved architecture checkout.")
+        raise ValueError("Set BUFFETT_CONTRACT_ROOT to an architecture checkout.")
 
-    # Trust only the selected checkout for this read-only Git invocation.
-    try:
-        tree = subprocess.run(
-            [
-                "git", "--no-optional-locks", "-c", f"safe.directory={root.as_posix()}",
-                "-C", str(root), "ls-tree", "-r", "-z", APPROVED_COMMIT, "--",
-                *CONTRACT_DOCS, EXAMPLES_PATH,
-            ],
-            check=True,
-            capture_output=True,
-            timeout=15,
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("Could not read the approved architecture commit with Git.") from exc
+    def git(*args, data=None):
+        # Trust only the selected checkout for this read-only Git invocation.
+        try:
+            return subprocess.run(
+                ["git", "--no-optional-locks", "-c", f"safe.directory={root.as_posix()}",
+                 "-C", str(root), *args],
+                check=True, capture_output=True, timeout=15, input=data,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Could not read approved commit {APPROVED_COMMIT} with Git.") from exc
 
-    loaded = {}
-    for entry in tree.split(b"\0"):
+    sources = (*CONTRACT_DOCS, EXAMPLES_PATH)
+    blobs = {}
+    for entry in git("ls-tree", "-r", "-z", APPROVED_COMMIT, "--", *sources).split(b"\0"):
         if not entry:
             continue
         metadata, path = entry.decode("utf-8").split("\t", 1)
         mode, kind, blob_id = metadata.split()
         if kind != "blob" or mode not in {"100644", "100755"}:
             raise ValueError(f"Expected a regular file in the approved commit: {path}")
-        source = root / path
-        if not source.is_file() or not source.resolve().is_relative_to(root):
-            raise ValueError(f"Missing or out-of-checkout contract file: {path}")
-        content = source.read_bytes()
-        # Accept Git's CRLF checkout conversion without ignoring other changes.
-        for data in (content, content.replace(b"\r\n", b"\n")):
-            header = f"blob {len(data)}\0".encode("ascii")
-            if hashlib.sha1(header + data).hexdigest() == blob_id:
-                loaded[path] = data
-                break
-        else:
-            raise ValueError(f"Contract file differs from {APPROVED_COMMIT}: {path}")
+        blobs[path] = blob_id
+    if set(CONTRACT_DOCS) - blobs.keys() or f"{EXAMPLES_PATH}/README.md" not in blobs:
+        raise ValueError("The approved commit is missing required contract sources.")
 
-    missing_docs = set(CONTRACT_DOCS) - loaded.keys()
-    if missing_docs or f"{EXAMPLES_PATH}/README.md" not in loaded:
-        raise ValueError("The approved checkout is missing required contract sources.")
-    return {
-        Path(path).name: json.loads(data)
-        for path, data in loaded.items()
-        if path.startswith(f"{EXAMPLES_PATH}/") and path.endswith(".json")
-    }
+    changed = git("diff", "--name-only", "-z", APPROVED_COMMIT, "HEAD", "--", *sources)
+    if changed:
+        paths = ", ".join(changed.decode("utf-8").strip("\0").split("\0"))
+        print(f"NOTE: contract changed since {APPROVED_COMMIT[:7]}: {paths}", file=sys.stderr)
+
+    examples = [path for path in blobs if path.endswith(".json")]
+    batch = git("cat-file", "--batch", data="".join(f"{blobs[path]}\n" for path in examples).encode("ascii"))
+    loaded, offset = {}, 0
+    for path in examples:
+        start = batch.index(b"\n", offset) + 1
+        end = start + int(batch[offset:start].split()[2])
+        loaded[Path(path).name] = json.loads(batch[start:end])
+        offset = end + 1
+    return loaded
 
 
 async def request(method, path, body=None):
