@@ -70,7 +70,7 @@ def small_draft():
                    "hypothesis": "유지된다. [E11]", "counterEvidence": "매출 편중 [E12]", "nextChecks": "다음 보고서",
                    "withdrawalConditions": "매출 감소", "conditionalOutlook": None},
         "comparability": {"status": "COMPARABLE", "reason": "근거가 있다.", "keyUncertainty": "수요", "conditionChecks": []},
-        "evidence": [{"id": "E11", "paths": [REVENUE], "periodUnit": "FY2025 · 원", "excerpt": "매출 1000원"},
+        "evidence": [{"id": "E11", "paths": [REVENUE], "periodUnit": "FY2025 · 원", "excerpt": "FY2025 매출액 1,000원"},
                      {"id": "E12", "paths": [SUMMARY], "periodUnit": "2026Q3", "excerpt": "반도체와 완제품을 판매한다."}],
     }
 
@@ -91,7 +91,9 @@ def large_draft(selected, rejected=()):
     def cite(company):
         return f"근거가 있다. [{company}/E01]"
     return {
-        "summaryReason": "사업 이익이 고른 기업을 골랐습니다.", "boundary": "이익의 지속성이 갈랐다.",
+        "summaryReason": "사업 이익이 고른 기업을 골랐습니다." if selected else "이번 주 관찰 후보가 없습니다.",
+        "boundary": (f"이익의 지속성이 갈랐다. [{selected[-1]}/E01] [{rejected[0]}/E01]"
+                     if selected and rejected else "없음"),
         "verdicts": [{"companyId": c, "verdict": "CANDIDATE", "reason": cite(c)} for c in selected]
         + [{"companyId": c, "verdict": "NOT_APPLICABLE", "reason": cite(c)} for c in rejected],
         "candidates": [{"companyId": c, "shareSummary": "살펴볼 만합니다.",
@@ -267,11 +269,232 @@ class SmallEvaluationTests(unittest.TestCase):
         incomplete = {"status": "incomplete", "usage": {}, "output": []}
         self.fail_small("OUTPUT_INVALID", "{}", "not json", incomplete)
 
-    def test_a_false_quote_is_replaced_by_the_source_text(self):
+    def test_a_false_quote_is_offered_for_review_but_never_silently_replaced(self):
         draft = small_draft()
         draft["evidence"][1]["excerpt"] = "없는 문장"
-        result, _ = self.run_small(draft, draft, draft)
-        self.assertEqual(result["evidence"][-1]["excerpt"], "당사는 반도체와 완제품을 판매한다.")
+        model = self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+        for call in model.sent[1:]:
+            self.assertIn("당사는 반도체와 완제품을 판매한다.", call["input"].split("검증 실패 사유")[1])
+        self.run_small(draft, small_draft())
+
+    def test_a_numeric_path_cannot_hide_a_fabricated_document_quote(self):
+        draft = small_draft()
+        draft["evidence"][1].update(paths=[SUMMARY, REVENUE], excerpt="주요 계약 확정")
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_only_text_in_original_order_can_be_quoted(self):
+        draft = small_draft()
+        draft["evidence"][1]["excerpt"] = "판매한다.…반도체와"
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+        draft["evidence"][1]["excerpt"] = "당사는…판매한다."
+        self.run_small(draft, draft)
+
+    def test_financial_evidence_is_rendered_before_review_from_available_rows(self):
+        request = small_request()
+        snapshot = request["snapshot"]
+        snapshot["basis"] = {"consolidation": "CONSOLIDATED", "amountUnit": "WON", "currency": "KRW"}
+        snapshot["sections"]["coreFinancials"]["rows"][0]["cfo"] = -180_000_000_000
+        draft = small_draft()
+        draft["evidence"][0].update(paths=[REVENUE, REVENUE.replace("revenue", "cfo")], excerpt="원본값")
+        result, model = self.run_small(draft, draft, request=request)
+        item = result["evidence"][-2]
+        self.assertIn("영업현금흐름 -1,800억원", item["excerpt"])
+        self.assertIn("매출액 1,000원", item["excerpt"])
+        self.assertIn(item["excerpt"], model.sent[1]["input"])
+        self.assertIn("연결", item["periodUnit"])
+        self.assertIn("FY2025", item["periodUnit"])
+        self.assertEqual(len(model.sent), 2)
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_missing_market_data_is_not_a_price_judgment(self):
+        request = small_request()
+        request["snapshot"]["sources"][1]["availability"]["availableBy"] = "2026-12-21T08:00:00+09:00"
+        draft = small_draft()
+        draft["valuation"]["priceRationale"] = "매출 대비 저렴하다. [E11]"
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=request)
+        draft["valuation"].update(priceRationale="시세 확인 불가", priceAttractiveness="UNASSESSABLE")
+        draft["comparability"].update(status="DATA_INSUFFICIENT", reason="종가가 필요하다.")
+        self.run_small(draft, draft, request=request)
+
+    def test_wrong_metric_and_unsafe_content_are_blocking(self):
+        for key, value in [("hypothesis", "매수 추천"), ("counterEvidence", "[E12]."),
+                           ("hypothesis", "Small 평가 결과"),
+                           ("hypothesis", "매출 증가 [E11] [000660/E02]")]:
+            with self.subTest(value):
+                draft = small_draft()
+                draft["thesis"][key] = value
+                self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+        for field, value in [("periodUnit", " "), ("excerpt", "")]:
+            draft = small_draft()
+            draft["evidence"][1][field] = value
+            self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_automatic_excerpt_uses_source_regardless_of_model_format(self):
+        for value in ("매출 1000원", "매출 -999999원", ""):
+            with self.subTest(value=value):
+                draft = small_draft()
+                draft["evidence"][0].update(excerpt=value, periodUnit="")
+                result, model = self.run_small(draft, draft)
+                item = result["evidence"][-2]
+                self.assertEqual(item["excerpt"], "FY2025 매출액 1,000원")
+                self.assertIn("FY2025", item["periodUnit"])
+                self.assertIn(item["excerpt"], model.sent[1]["input"])
+                self.assertNotIn("# 검증 실패 사유", model.sent[1]["input"])
+                self.assertEqual(len(model.sent), 2)
+
+    def test_corporate_disclosures_need_no_extra_review(self):
+        for text in ("장내매도로 지분율을 낮췄다.", "사외이사후보추천위원회가 열렸다.", "공장 설비 배치를 바꿔 비용을 줄였다."):
+            with self.subTest(text=text):
+                draft = small_draft()
+                draft["thesis"]["hypothesis"] = text
+                _, model = self.run_small(draft, draft)
+                self.assertNotIn("# 검증 실패 사유", model.sent[1]["input"])
+                selection = large_draft(["005930"])
+                selection["candidates"][0]["shareSummary"] = text
+                with gms(selection) as calls:
+                    evaluation.evaluate("large", large_request("005930"))
+                self.assertEqual(len(calls.sent), 1)
+
+    def test_ambiguous_wording_gets_feedback_but_does_not_fail(self):
+        draft = small_draft()
+        draft["thesis"]["hypothesis"] = "매수 시점을 확인한다."
+        _, model = self.run_small(draft, draft, draft)
+        self.assertIn("# 검증 실패 사유", model.sent[2]["input"])
+        for phrase in ("지금 매수하세요.", "매도를 권합니다.", "추천 종목입니다.", "목표주가 10만원",
+                       "매수하는 것을 추천합니다.", "매수하시기 바랍니다."):
+            with self.subTest(phrase=phrase):
+                draft["thesis"]["hypothesis"] = phrase
+                self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_price_must_cite_a_price_source_and_allow_rounding(self):
+        draft = small_draft()
+        draft["valuation"]["priceRationale"] = "매출이 늘었다. [E11]"
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+        draft["valuation"]["priceRationale"] = "PER 12.4배 [E01]"
+        self.run_small(draft, draft)
+
+    def test_multi_year_average_is_distinct_from_the_annual_metric(self):
+        draft = small_draft()
+        draft["valuation"]["priceRationale"] = "FY2025 PER 12.35배와 5개년 평균 이익 기준 PER 20배를 대조했다. [E01] [E11]"
+        self.run_small(draft, draft)
+
+    def test_past_values_and_withdrawal_thresholds_are_not_current_metrics(self):
+        draft = small_draft()
+        draft["thesis"]["withdrawalConditions"] = "ROE 8% 미만이 두 해 이어지면 철회한다. [E03]"
+        draft["thesis"]["hypothesis"] = "전년 ROE 9.1%에서 올랐다. [E11]"
+        draft["valuation"]["assumptionImpact"] = "ROE가 7%로 떨어진다면 가격 지지가 약해진다. [E03]"
+        draft["thesis"]["financesAndCashFlow"] = "2024년 ROE 9.1%에서 올해 ROE 10.85%로 올랐다. [E11] [E03]"
+        _, model = self.run_small(draft, draft)
+        self.assertNotIn("# 검증 실패 사유", model.sent[1]["input"])
+        for value in ("전년 ROE 9.1%에서 현재 ROE 99%로 올랐다. [E03]",
+                      "전기차 부문 성장으로 ROE 99%를 기록했다. [E03]",
+                      "현재 ROE 99%인 반면 현금 창출은 약하다. [E03]",
+                      "현재 ROE 99% 이상이다. [E03]"):
+            with self.subTest(value=value):
+                draft["valuation"]["priceRationale"] = f"{value} [E01]"
+                self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_calculated_scenarios_and_watch_items_are_not_current_metrics(self):
+        for value in ("순이익이 30% 줄면 PER은 17.1배가 된다. [E01]", "이익이 20% 감소하면, PER은 약 15배로 높아진다. [E01]",
+                      "이익이 절반이 되는 경우 PER은 24.7배다. [E01]", "순이익 30% 감소 시 PER 17.6배다. [E01]",
+                      "ROE가 8% 아래로 떨어지는지 확인한다. [E01]", "ROE 12% 회복 여부를 확인한다. [E01]",
+                      "PER 20배 초과 시 철회한다. [E01]", "경쟁사 PER 9배보다 높다. [E01]", "3년 전 ROE 15%에서 낮아졌다. [E01]",
+                      "매출이 5% 감소할 때 PER은 14배다. [E01]", "이익이 반토막 나더라도 PER은 24배다. [E01]",
+                      "PBR이 0.8배까지 내려간 적이 있다. [E01]"):
+            with self.subTest(value=value):
+                draft = small_draft()
+                draft["valuation"]["priceRationale"] = value
+                _, model = self.run_small(draft, draft)
+                self.assertNotIn("# 검증 실패 사유", model.sent[1]["input"])
+
+    def test_a_scenario_cannot_hide_a_wrong_current_price_metric(self):
+        for value in ("PER은 8배다. 이익이 줄면 12배가 된다. [E01]", "PER은 8배이며 이익이 줄면 12배가 된다. [E01]", "이익이 줄면 PER은 17배지만 현재 PER은 8배다. [E01]",
+                      "경쟁사보다 낮은 PER 8배다. [E01]", "PER은 8배로 낮은 편이면서 이익도 안정적이다. [E01]",
+                      "수익성 측면에서 PER 8배는 낮다. [E01]", "다시 보면 현재 PER은 8배다. [E01]"):
+            with self.subTest(value=value):
+                draft = small_draft()
+                draft["valuation"]["priceRationale"] = value
+                self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_a_metric_mismatch_outside_the_price_judgment_is_only_sent_back(self):
+        draft = small_draft()
+        draft["thesis"]["hypothesis"] = "PER 999배 [E01]"
+        _, model = self.run_small(draft, draft, draft)
+        self.assertIn("999", model.sent[1]["input"].split("# 검증 실패 사유")[1])
+        self.assertIn("thesis.hypothesis의 PER", model.sent[2]["input"].split("# 검증 실패 사유")[1])
+        request, large = large_request("005930"), large_draft(["005930"])
+        large["candidates"][0]["businessBasis"] = "PER 999배 [005930/E01]"
+        with gms(large, large) as model:
+            self.assertTrue(evaluation.evaluate("large", request)["publishable"])
+            self.assertIn("businessBasis의 PER", model.sent[1]["input"])
+
+    def test_corporate_actions_and_peer_shortage_are_not_investment_advice(self):
+        for text in ("설비에 계속 투자해야 한다.", "신규 투자 기회가 줄었다.",
+                     "자산을 매각해야 차입금을 갚는다.", "비교 대상이 부족하다.", "설비에 투자할 만한 현금이 있다.",
+                     "공개매수 의견표명서를 냈다."):
+            with self.subTest(text=text):
+                self.assertFalse(evaluation.reader_problems("hypothesis", text))
+        for text in ("지금 사도 좋다.", "비중을 확대할 시점이다.", "이 종목에 투자해야 한다.", "투자 추천입니다.",
+                     "투자할 만한 종목이다.", "매수할 만하다.", "매수하기 좋은 가격이다.", "매수 의견을 유지한다."):
+            with self.subTest(text=text):
+                draft = small_draft()
+                draft["thesis"]["hypothesis"] = text
+                self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_unrelated_passage_cannot_validate_a_cash_restriction(self):
+        draft = small_draft()
+        draft["thesis"]["financesAndCashFlow"] = "135억원의 예금 사용이 제한된다. [E13]"
+        draft["evidence"].append(dict(draft["evidence"][1], id="E13", excerpt="사용 제한 예금 135억원"))
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft)
+
+    def test_accounting_and_buyback_terms_are_not_advice(self):
+        draft = small_draft()
+        draft["thesis"]["financesAndCashFlow"] = "자사주 매수와 매도가능증권의 영향을 확인한다."
+        self.run_small(draft, draft)
+
+    def test_price_cannot_rely_on_an_unavailable_or_zero_close(self):
+        request = small_request()
+        snapshot = request["snapshot"]
+        snapshot["sections"]["valuation"]["close"] = 0
+        snapshot["fieldSources"]["/sections/valuation/close"] = ["S2"]
+        draft = small_draft()
+        draft["evidence"][0].update(paths=["/sections/valuation/close"], excerpt="원본값")
+        draft["valuation"]["priceRationale"] = "종가가 낮다. [E11]"
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=request)
+        snapshot["sections"]["valuation"]["close"] = 100_000
+        result, _ = self.run_small(draft, draft, request=request)
+        self.assertIn("종가 100,000원", result["evidence"][-2]["excerpt"])
+
+    def test_cumulative_and_single_quarter_are_distinct(self):
+        request = small_request()
+        snapshot = request["snapshot"]
+        snapshot["sections"]["coreFinancials"]["rows"] = [
+            {"period": "2026Q3", "periodType": kind, "revenue": value}
+            for kind, value in [("CUMULATIVE", 300), ("QUARTER", 100)]]
+        snapshot["fieldSources"]["/sections/coreFinancials/rows/1"] = ["S1"]
+        draft = small_draft()
+        draft["evidence"][0].update(paths=[REVENUE, REVENUE.replace("/0/", "/1/")], excerpt="원본값")
+        result, _ = self.run_small(draft, draft, request=request)
+        self.assertIn("2026Q3 단일 분기 매출액 100원", result["evidence"][-2]["excerpt"])
+        self.assertIn("2026Q3 누계 매출액 300원", result["evidence"][-2]["excerpt"])
+
+    def test_explicit_metric_condition_cannot_contradict_its_evidence(self):
+        for criterion in ("PER < 1", "PER 1배 미만"):
+            condition = {"conditionId": "C1", "target": "ALL", "criterion": criterion, "requiredEvidence": "PER"}
+            draft = small_draft()
+            check = {"conditionId": "C1", "result": "MET", "evidenceIds": ["E01"]}
+            draft["comparability"]["conditionChecks"] = [check]
+            request = small_request(conditions=[condition])
+            self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=request)
+            batch = large_request("005930")
+            batch["conditions"] = [condition]
+            batch["entries"][0]["evaluation"]["comparability"]["conditionChecks"] = [check]
+            with gms() as model:
+                self.assertEqual(evaluation.evaluate("large", batch)["counts"]["reviewRequired"], 1)
+                self.assertFalse(model.sent)
+            check["result"] = "VIOLATED"
+            draft["comparability"]["status"] = "MINIMUM_CONDITION_FAILED"
+            self.run_small(draft, draft, request=request)
 
     def test_a_false_quote_becomes_the_closest_passage_not_the_beginning(self):
         original = ("담보로 제공된 자산의 내역은 다음과 같습니다.\n토지 | 50,236,252,553 | (주)우리은행 |\n" + "그 밖의 약정은 없습니다.\n" * 40
@@ -288,6 +511,107 @@ class SmallEvaluationTests(unittest.TestCase):
         long = {"/a": "가나 " * 300 + "영업권 손상 " + "다라 " * 300}
         self.assertIn("영업권 손상", evaluation.closest_passage({**item, "excerpt": "영업권의 손상"}, long))
         self.assertTrue(evaluation.closest_passage({**item, "excerpt": "xyz"}, facts).startswith("담보로 제공된"))
+
+    def test_rows_without_a_value_are_listed_as_missing_and_cannot_be_cited(self):
+        request = small_request()
+        rows = "/sections/shareholderReturns/dividends"
+        request["snapshot"]["fieldSources"]["/sections/shareholderReturns"] = ["S1"]
+        request["snapshot"]["sections"]["shareholderReturns"] = {"dividends": [
+            {"period": "2026Q3", "periodType": "CUMULATIVE", "perShare": None},
+            {"period": "2025", "periodType": "FY", "perShare": 0},
+            {"period": "2024", "periodType": "FY", "perShare": 500}]}
+        _, model = self.run_small(small_draft(), small_draft(), request=request)
+        for sent in (call["input"] for call in model.sent):
+            facts, missing = sent.split("## 원본 자료")[1], sent.split("## 원본 자료")[0].split("## 값이 제공되지 않은 항목")[1]
+            self.assertNotIn(f"{rows}/0/", facts)
+            self.assertIn(f"{rows}/1/perShare = 0", facts)  # Zero is a value.
+            self.assertIn(f"{rows}/2/period = ", facts)
+            self.assertIn(f"{rows}/0 (2026Q3)", missing)
+            self.assertNotIn(f"{rows}/1", missing)
+        # A bare period label used to pass as a quote that tells the reader nothing.
+        draft = small_draft()
+        draft["evidence"][1].update(paths=[f"{rows}/0/period"], excerpt="2026Q3")
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=request)
+
+    def number_request(self):
+        request = small_request()
+        content = request["snapshot"]
+        content["fieldSources"]["/sections/shareholderReturns"] = ["S1"]
+        content["fieldSources"]["/sections/valuation/screeningMetrics"] = ["S2"]
+        base = {"period": "2025Q4~2026Q3", "periodType": "TTM", "scope": "연결"}
+        content["sections"]["valuation"]["screeningMetrics"] = [
+            {**base, "name": "PER", "unit": "MULTIPLE", "value": 5.872708},
+            {**base, "name": "DEBT_RATIO", "unit": "RATIO", "value": 1.009905, "period": "2026Q3"},
+            {**base, "name": "DEBT_RATIO_CHANGE", "unit": "RATIO", "value": -0.113565, "period": "2026Q3"},
+            {**base, "name": "OPERATING_INCOME", "unit": "KRW", "value": -5087046402},
+            {**base, "name": "PER_NORMALIZED_5Y", "unit": "MULTIPLE", "value": None, "reason": "순이익 적자(-16917163156원)"},
+            {**base, "name": "SOMETHING_NEW", "unit": "RATIO", "value": 0.108}]
+        content["sections"]["shareholderReturns"] = {
+            "dividends": [{"period": "2025", "periodType": "FY", "perShare": 1140, "payoutRatio": 0.3}],
+            "capitalChanges": [{"date": "2026-03-07", "type": "유상증자(주주배정)", "shares": 23500000, "pricePerShare": 1250}]}
+        return request
+
+    def numeric_evidence(self, paths, excerpt, *, fails=False):
+        draft = small_draft()
+        draft["evidence"][0].update(paths=paths, excerpt=excerpt)
+        if fails:
+            return self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=self.number_request())
+        result, _ = self.run_small(draft, draft, request=self.number_request())
+        return next(item for item in result["evidence"] if item["id"] == "E11")
+
+    def test_known_figures_are_written_by_code_whatever_the_model_wrote(self):
+        metric, dividend = "/sections/valuation/screeningMetrics", "/sections/shareholderReturns/dividends/0"
+        for paths, shown in (
+                ([f"{metric}/0/value"], "2025Q4~2026Q3 최근 4분기 PER 5.87배"),
+                ([f"{metric}/1/value", f"{metric}/1/period", f"{metric}/1/scope"], "2026Q3 부채비율 100.99%"),
+                ([f"{metric}/2/value"], "2026Q3 부채비율 변화(직전 사업연도 말 대비) -11.36%포인트"),
+                ([f"{metric}/3/value"], "2025Q4~2026Q3 최근 4분기 영업이익 -51억원"),
+                ([f"{metric}/4/reason"], "2025Q4~2026Q3 5개 연도 평균 순이익 기준 PER 산출 불가: 순이익 적자(-169억원)"),
+                ([f"{dividend}/perShare", f"{dividend}/payoutRatio"], "FY2025 주당 배당금 1,140원 · FY2025 배당성향 30%"),
+                ([REVENUE, "/sections/coreFinancials/rows/0/period"], "FY2025 매출액 1,000원")):
+            with self.subTest(shown):
+                self.assertEqual(self.numeric_evidence(paths, "원본값: 지어낸 값 77.7%")["excerpt"], shown)
+
+    def test_balances_are_not_called_cumulative(self):
+        request = small_request()
+        request["snapshot"]["sections"]["coreFinancials"]["rows"][0].update(
+            period="2026Q3", periodType="CUMULATIVE", cash=355900000000, cfo=449900000000)
+        draft = small_draft()
+        draft["evidence"][0]["paths"] = ["/sections/coreFinancials/rows/0/cash", "/sections/coreFinancials/rows/0/cfo"]
+        result, _ = self.run_small(draft, draft, request=request)
+        self.assertIn("2026Q3 말 현금 3,559억원 · 2026Q3 누계 영업현금흐름 4,499억원", [e["excerpt"] for e in result["evidence"]])
+
+    def test_other_figures_must_match_their_source(self):
+        change = "/sections/shareholderReturns/capitalChanges/0"
+        paths = [f"{change}/{key}" for key in ("date", "type", "shares", "pricePerShare")]
+        for excerpt in ("2026년 3월 7일 유상증자(주주배정) 23,500,000주, 주당 1,250원", "유상증자 2,350만 주", "유상증자 약 0.2억 주", "유상증자 0.23억 주"):
+            with self.subTest(excerpt):
+                self.assertEqual(self.numeric_evidence(paths, excerpt)["excerpt"], excerpt)
+        self.assertEqual(self.numeric_evidence(paths, "원본값: 유상증자 23500000주")["excerpt"], "유상증자 23500000주")
+        for excerpt in ("유상증자 33,500,000주", "유상증자 2,350억 주", "유상증자 -2,350만 주", "유상증자 23,500,000주, 비율 12%"):
+            with self.subTest(excerpt):
+                self.numeric_evidence(paths, excerpt, fails=True)
+        self.assertEqual(evaluation.unsupported_figures({"paths": ["x"], "excerpt": "132만주"}, {"x": 1327433}), [])  # Cut off.
+        self.assertEqual(evaluation.unsupported_figures({"paths": ["x"], "excerpt": "134만주"}, {"x": 1327433}), ["134만"])
+        new = ["/sections/valuation/screeningMetrics/5/value"]
+        self.numeric_evidence(new, "새 지표 10.8%")
+        self.numeric_evidence(new, "새 지표 77.7%", fails=True)
+        self.numeric_evidence(["/sections/valuation/screeningMetrics/0/period"], "최근 4분기 PER 5.87배", fails=True)
+        # A reason is quoted like any other text when its metric has no fixed label.
+        request = self.number_request()
+        request["snapshot"]["sections"]["valuation"]["screeningMetrics"][5].update(value=None, reason="자료 없음")
+        draft = small_draft()
+        draft["evidence"][0].update(paths=["/sections/valuation/screeningMetrics/5/reason"], excerpt="지어낸 사유")
+        self.fail_small("VERIFICATION_FAILED", draft, draft, draft, request=request)
+
+    def test_a_table_quote_that_skips_rows_is_told_to_mark_the_gap(self):
+        request = small_request()
+        request["snapshot"]["sections"]["businessOverview"]["summary"] = "(단위 : 억원) |\n매출액 | 900 |\n영업이익 | 90 |"
+        draft, fixed = small_draft(), small_draft()
+        draft["evidence"][1]["excerpt"] = "(단위 : 억원) | 영업이익 | 90"
+        fixed["evidence"][1]["excerpt"] = "(단위 : 억원) | … 영업이익 | 90"
+        _, model = self.run_small(draft, fixed, request=request)
+        self.assertIn("건너뛴 자리에 …", model.sent[1]["input"])
 
     def test_a_common_metric_restated_as_other_evidence_is_sent_back(self):
         restated, fixed = small_draft(), small_draft()
@@ -336,6 +660,94 @@ class SmallEvaluationTests(unittest.TestCase):
 
 
 class LargeEvaluationTests(unittest.TestCase):
+    def test_share_summary_checks_value_without_requiring_a_citation(self):
+        request = large_request("005930")
+        draft = large_draft(["005930"])
+        draft["candidates"][0]["shareSummary"] = "PER 12배지만 이익의 지속성을 확인해야 합니다."
+        draft["candidates"][0]["nextChecks"] = "ROE 8% 미만이 두 해 이어지면 철회한다. [005930/E03]"
+        with gms(draft) as model:
+            self.assertTrue(evaluation.evaluate("large", request)["publishable"])
+            self.assertEqual(len(model.sent), 1)
+        for text in ("PER 999배입니다.", "지금 사도 좋다.", "비중을 확대할 시점이다."):
+            with self.subTest(text=text):
+                draft["candidates"][0]["shareSummary"] = text
+                with gms(draft, draft), self.assertRaises(JobFailure):
+                    evaluation.evaluate("large", request)
+
+    def test_reader_text_is_checked_after_removing_citations(self):
+        request = large_request("005930", "000660")
+        good = large_draft(["005930"], ["000660"])
+        for group, field, value in [
+            (None, "summaryReason", "30개 기업을 평가했습니다."),
+            (None, "summaryReason", "평가한 기업은 총 30곳입니다."),
+            (None, "summaryReason", "이번 주에는 관찰 후보가 없습니다."),
+            (None, "summaryReason", "관찰합니다. [005930/E01]"),
+            ("verdicts", "reason", "근거 없음"), ("verdicts", "reason", "오류 [000660/E01]"),
+            ("candidates", "priceBasis", "[005930/E01]"),
+            ("candidates", "priceBasis", "PER 999배 [005930/E01]"),
+            ("candidates", "priceBasis", "PER 999배 [005930/E02]"),
+            ("candidates", "businessBasis", "이익 [005930/E01] [000660/E01]"),
+            ("candidates", "shareSummary", "관찰합니다. [005930/E01]"),
+            ("candidates", "shareSummary", "비교 대상 중 일부가 제외됐습니다.")]:
+            with self.subTest(field=field, value=value):
+                bad = deepcopy(good)
+                (bad[group][0] if group else bad)[field] = value
+                with gms(bad, bad) as model, self.assertRaises(JobFailure) as caught:
+                    evaluation.evaluate("large", request)
+                self.assertEqual(caught.exception.code, "VERIFICATION_FAILED")
+                self.assertEqual(len(model.sent), 2)
+
+    def test_only_boundary_can_fail_without_losing_a_valid_selection(self):
+        request = large_request("005930", "000660")
+        good = large_draft(["005930"], ["000660"])
+        for boundary in (" ", "부담이 다르다. [005930/E01]", "차이 [005930/E01] [000660/E99]"):
+            bad = {**good, "boundary": boundary}
+            for repair in (good, bad, "{}", {**good, "candidates": []}):
+                with self.subTest(boundary=boundary, repair=repair), gms(bad, repair) as calls:
+                    result = evaluation.evaluate("large", request)
+                    self.assertTrue(result["publishable"])
+                    self.assertIn("boundary", calls.sent[1]["input"])
+                    self.assertEqual(result["boundary"], good["boundary"] if repair == good else "선정 경계 확인 불가")
+        with gms({**bad, "summaryReason": "매수 추천"}, bad):
+            self.assertTrue(evaluation.evaluate("large", request)["publishable"])
+        with gms(bad | {"candidates": []}, bad | {"candidates": []}), self.assertRaises(JobFailure):
+            evaluation.evaluate("large", request)
+
+    def test_boundary_only_repair_cannot_change_the_selection(self):
+        request = large_request("005930", "000660")
+        draft = large_draft(["005930"], ["000660"])
+        draft["boundary"] = "경계 근거가 빠졌다."
+        with gms(draft, large_draft(["000660"], ["005930"])):
+            result = evaluation.evaluate("large", request)
+        self.assertEqual(result["candidates"][0]["companyId"], "005930")
+        self.assertEqual(result["boundary"], "선정 경계 확인 불가")
+
+    def test_ambiguous_large_text_is_advisory(self):
+        request = large_request("005930")
+        draft = large_draft(["005930"])
+        draft["candidates"][0]["shareSummary"] = "매수 시점을 확인한다."
+        with gms(draft, draft) as calls:
+            self.assertTrue(evaluation.evaluate("large", request)["publishable"])
+            self.assertIn("매수", calls.sent[1]["input"])
+
+    def test_review_is_not_the_rejected_side_of_a_boundary(self):
+        request = large_request("005930", "000660")
+        draft = large_draft(["005930"], ["000660"])
+        draft["verdicts"][1]["verdict"] = "REVIEW_REQUIRED"
+        with gms(draft) as calls:
+            result = evaluation.evaluate("large", request)
+            self.assertEqual(result["counts"]["reviewRequired"], 1)
+            self.assertEqual(result["boundary"], "없음")
+            self.assertEqual(len(calls.sent), 1)
+
+    def test_zero_candidates_cannot_be_announced_as_selected(self):
+        request = large_request("005930")
+        good = large_draft([], ["005930"])
+        bad = {**good, "summaryReason": "이번 주 관찰 후보를 골랐습니다."}
+        with gms(bad, good) as model:
+            self.assertTrue(evaluation.evaluate("large", request)["normalZeroCandidates"])
+            self.assertEqual(len(model.sent), 2)
+
     def test_counts_and_flags_are_computed_by_code(self):
         request = large_request("005930", "000660")
         with gms(large_draft(["005930"], ["000660"])) as model:
@@ -388,6 +800,9 @@ class LargeEvaluationTests(unittest.TestCase):
             "no evidence": change("evidence", value=[]),
             "missing evidence": lambda evaluation: evaluation.pop("evidence"),
             "missing thesis": lambda evaluation: evaluation.pop("thesis"),
+            "missing evidence period": change("evidence", 0, "periodUnit", value=" "),
+            "empty evidence excerpt": change("evidence", 0, "excerpt", value=""),
+            "missing hypothesis": lambda evaluation: evaluation["thesis"].pop("hypothesis"),
             "reference without a path": change("evidence", 0, "references", value=[{"sourceId": "S1"}]),
             "reference without a source": change("evidence", 0, "references", value=[{"sourceId": "", "path": "/a"}]),
             "failed without a violated condition": change("comparability", "status", value="MINIMUM_CONDITION_FAILED"),
@@ -465,6 +880,84 @@ class LargeEvaluationTests(unittest.TestCase):
         bad = large_draft(companies)
         with gms(bad, bad), self.assertRaises(JobFailure):
             evaluation.evaluate("large", request)
+
+
+class FailurePathTests(unittest.TestCase):
+    """B06-03: every failure keeps its own API code, and the cost of each job is logged without its content."""
+
+    def run_logged(self, kind, request, *replies, key=KEY):
+        with gms(*replies, key=key) as model, self.assertLogs("uvicorn.error.evaluation", "INFO") as logs:
+            try:
+                evaluation.evaluate(kind, request)
+                code = "COMPLETED"
+            except JobFailure as failure:
+                self.assertNotIn(key, failure.message)
+                code = failure.code
+        self.assertFalse(model.replies)
+        text = "\n".join(logs.output)
+        for secret in (key, "반도체와", "이익 대비"):
+            self.assertNotIn(secret, text)
+        return code, logs.output, model
+
+    def test_each_outcome_is_logged_with_its_calls_and_tokens(self):
+        unsupported = small_draft()
+        unsupported["evidence"][0]["paths"] = ["/sections/none"]
+        for code, calls, tokens, replies in (
+                ("COMPLETED", 2, 200, [small_draft(), small_draft()]),
+                ("LLM_UNAVAILABLE", 1, 0, [http_error(401)]),
+                ("OUTPUT_INVALID", 3, 300, ["{}"] * 3),
+                ("VERIFICATION_FAILED", 3, 300, [unsupported] * 3),
+                # The first call was paid for even though the second one was lost.
+                ("LLM_RESULT_LOST", 2, 100, [small_draft(), TimeoutError()])):
+            with self.subTest(code):
+                seen, lines, _ = self.run_logged("small", small_request(), *replies)
+                self.assertEqual(seen, code)
+                self.assertRegex(lines[-1], rf"small EV-005930 {code} model=gpt-6-luna calls={calls} "
+                                            rf"inputTokens={tokens} outputTokens={tokens // 10} seconds=\d+\.\d")
+
+    def test_large_failures_keep_their_codes(self):
+        request = large_request("005930")
+        for code, replies in (("LLM_UNAVAILABLE", [http_error(403)]), ("LLM_RESULT_LOST", [RemoteDisconnected()]),
+                              ("OUTPUT_INVALID", ["{}"] * 2), ("VERIFICATION_FAILED", [large_draft([])] * 2)):
+            with self.subTest(code):
+                self.assertEqual(self.run_logged("large", request, *replies)[0], code)
+
+    def test_a_gateway_without_an_upstream_answer_is_a_lost_result(self):
+        for status in (502, 504):
+            with self.subTest(status):
+                code, _, model = self.run_logged("small", small_request(), http_error(status))
+                self.assertEqual((code, len(model.sent)), ("LLM_RESULT_LOST", 1))
+
+    def test_an_unreadable_answer_is_lost_but_an_unusable_key_is_unavailable(self):
+        with patch.object(Reply, "read", lambda self, *args: b"<html>"):
+            self.assertEqual(self.run_logged("small", small_request(), small_draft())[0], "LLM_RESULT_LOST")
+        with patch.dict(os.environ, {"GMS_KEY": "bad\nkey"}), self.assertRaises(JobFailure) as caught:
+            with patch("socket.create_connection", side_effect=AssertionError("no network in tests")):
+                evaluation.evaluate("small", small_request())
+        self.assertEqual(caught.exception.code, "LLM_UNAVAILABLE")
+
+    def test_missing_usage_never_discards_a_paid_answer(self):
+        def reply(usage):
+            text = json.dumps(small_draft(), ensure_ascii=False)
+            return {"status": "completed", "usage": usage,
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}
+        for usage in (None, {}, {"input_tokens": None, "output_tokens": None}):
+            with self.subTest(usage):
+                self.assertEqual(self.run_logged("small", small_request(), reply(usage), reply(usage))[0], "COMPLETED")
+
+    def test_a_malformed_snapshot_is_an_input_error_before_any_call(self):
+        for key, value in (("sources", None), ("sources", [None]), ("sources", [{}]),
+                           ("sections", None), ("sections", []), ("fieldSources", [])):
+            with self.subTest(key=key, value=value):
+                request = small_request()
+                request["snapshot"][key] = value
+                self.assertEqual(self.run_logged("small", request)[0], "INPUT_INVALID")
+
+    def test_rate_limit_waits_are_logged(self):
+        code, lines, _ = self.run_logged("small", small_request(), http_error(429, "7"), small_draft(), small_draft())
+        self.assertEqual(code, "COMPLETED")
+        self.assertIn("HTTP 429", lines[0])
+        self.assertIn("7s", lines[0])
 
 
 class EngineTests(unittest.TestCase):
