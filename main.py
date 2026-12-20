@@ -44,6 +44,9 @@ FAKE_DEBT_CONDITION = "최신 공시 차입금 ÷ 자본총계가 10% 이하"
 FINANCIAL_ROW_PATH = "/sections/coreFinancials/rows/0"
 DEBT_FIELDS = ("borrowings", "totalEquity")
 COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
+# M1-02 검증용(결정 기록 45절). 비우면 기존 가짜 엔진. NO_CANDIDATES: 모두 비교 가능·가격 매력 낮음(정상 0개),
+# PARTIAL: 기본 상태가 JUDGMENT_DEFERRED인 기업의 Small을 실패시킴(후보는 있으나 PARTIAL)
+FAKE_SCENARIOS = ("", "NO_CANDIDATES", "PARTIAL")
 
 
 class SmallRequest(BaseModel):
@@ -111,7 +114,14 @@ def fake_condition_checks(req: SmallRequest, row: dict, references: list[dict]) 
 
 
 def fake_small(req: SmallRequest) -> dict:
+    scenario = os.environ.get("FAKE_SCENARIO", "")
+    if scenario not in FAKE_SCENARIOS:
+        raise ValueError(f"unknown FAKE_SCENARIO {scenario}")
     status = FAKE_STATUSES[sum(map(ord, req.companyId)) % len(FAKE_STATUSES)]
+    if scenario == "PARTIAL" and status == "JUDGMENT_DEFERRED":
+        raise RuntimeError("FAKE_SCENARIO=PARTIAL fails this Small")
+    if scenario == "NO_CANDIDATES":
+        status = "COMPARABLE"
     row, references = fake_financial_evidence(req.snapshot)
     condition_checks = fake_condition_checks(req, row, references)
     results = {check["result"] for check in condition_checks}
@@ -133,7 +143,8 @@ def fake_small(req: SmallRequest) -> dict:
         "evaluationId": req.evaluationId,
         "snapshotId": req.snapshotId,
         "valuation": {
-            "priceAttractiveness": "MIXED" if status == "COMPARABLE" else "UNASSESSABLE",
+            "priceAttractiveness": ("UNATTRACTIVE" if scenario == "NO_CANDIDATES" else "MIXED")
+            if status == "COMPARABLE" else "UNASSESSABLE",
             "method": "가짜 구현",
             "priceRationale": "가짜 응답 [E01]",
             "assumptionImpact": "가짜 응답",
