@@ -17,6 +17,14 @@ POLL_INTERVAL_SECONDS = 1
 LOST_RESULT = {"code": "LLM_RESULT_LOST", "message": "Model call may have started and its result is unavailable"}
 
 
+class JobFailure(Exception):
+    """An execution failure with an EvaluationEngine API error code and a message safe to store."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
 class PostgresJobs:
     def __init__(self, dsn: str):
         self.dsn = dsn
@@ -179,8 +187,11 @@ class JobRunner:
         try:
             try:
                 result, error = self.execute(kind, payload), None
+            except JobFailure as exc:
+                LOGGER.error("Processor job %s failed (%s)", job_id, exc.code)
+                result, error = None, {"code": exc.code, "message": exc.message}
             except Exception as exc:
-                LOGGER.error("Processor fake evaluator failed (%s)", type(exc).__name__)
+                LOGGER.error("Processor evaluator failed (%s)", type(exc).__name__)
                 result, error = None, {"code": "OUTPUT_INVALID", "message": "Evaluation did not produce a result"}
             with self.database:
                 if self.failure is None:
