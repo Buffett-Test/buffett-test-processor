@@ -2,7 +2,9 @@ from asyncio import to_thread
 from collections import Counter
 from contextlib import asynccontextmanager
 import json
+import logging
 import os
+import re
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -47,6 +49,26 @@ COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
 # M1-02 검증용(결정 기록 45절). 비우면 기존 가짜 엔진. NO_CANDIDATES: 모두 비교 가능·가격 매력 낮음(정상 0개),
 # PARTIAL: 기본 상태가 JUDGMENT_DEFERRED인 기업의 Small을 실패시킴(후보는 있으나 PARTIAL)
 FAKE_SCENARIOS = ("", "NO_CANDIDATES", "PARTIAL")
+DEBT_LABELS = {"borrowings": "차입금", "totalEquity": "자본총계"}
+# 시연용 가짜 엔진 문구(GMS_KEY가 있을 때만). 판정은 가짜 엔진, 문구만 스냅샷을 읽고 양식대로 쓴다. 실제 모델(B06)이 대체한다.
+FAKE_TEXT_PROMPT_VERSION = "fake-text-v1"
+THESIS_TEXT_FIELDS = ["businessAndEarnings", "financesAndCashFlow", "hypothesis", "counterEvidence", "nextChecks",
+                      "withdrawalConditions"]
+SMALL_TEXT_FIELDS = ["priceRationale", "assumptionImpact", *THESIS_TEXT_FIELDS, "reason", "keyUncertainty"]
+LARGE_TEXT_FIELDS = ["selectionReason", "priceBasis", "businessBasis", "keyRisks", "nextChecks", "shareSummary"]
+TEXT_RULES = ("주어진 자료에 있는 사실과 숫자만 쓴다. 자료에 없는 숫자·사건을 만들지 않는다. "
+              "투자 권유·매수·매도·추천·목표가 표현을 쓰지 않고 '관찰 후보' 관점으로 쓴다. "
+              "금액은 조 원·억 원 단위로 쓴다. 각 항목은 한국어 1~2문장. 대괄호 인용 표시는 쓰지 않는다.")
+SMALL_TEXT_PROMPT = ("한국 상장사 한 곳의 공시 스냅샷 요약을 읽고 가치투자 관점의 기업 평가 문구를 채운다. "
+                     "priceRationale: 현재 가격 수준을 PER·PBR 등으로 판단한 근거, assumptionImpact: 그 판단이 기대는 가정, "
+                     "businessAndEarnings: 사업과 이익 흐름, financesAndCashFlow: 재무 상태와 현금흐름, hypothesis: 관찰 가설, "
+                     "counterEvidence: 가설에 반하는 사실, nextChecks: 다음에 확인할 공시·지표, "
+                     "withdrawalConditions: 관찰을 그만둘 조건, reason: 다른 기업과 비교 가능한 이유, "
+                     "keyUncertainty: 가장 큰 불확실성. " + TEXT_RULES)
+LARGE_TEXT_PROMPT = ("이번 주 관찰 후보로 뽑힌 기업 한 곳의 평가 문서를 읽고 후보 설명을 채운다. "
+                     "selectionReason: 후보로 본 이유, priceBasis: 가격 판단 근거, businessBasis: 사업 근거, "
+                     "keyRisks: 핵심 위험, nextChecks: 다음 확인 사항, shareSummary: 텔레그램 채널에 올릴 60자 이내 한 줄 요약. "
+                     + TEXT_RULES)
 
 
 class SmallRequest(BaseModel):
@@ -113,6 +135,49 @@ def fake_condition_checks(req: SmallRequest, row: dict, references: list[dict]) 
     return checks
 
 
+def won(value) -> str:
+    if type(value) is not int:
+        return str(value)
+    if abs(value) >= 10**12:
+        return f"{value / 10**12:.1f}조 원"
+    if abs(value) >= 10**8:
+        return f"{value / 10**8:,.0f}억 원"
+    return f"{value:,}원"
+
+
+def snapshot_digest(company_id: str, snapshot: dict) -> dict:
+    """GMS에 넘길 스냅샷 요약: 사업·부문·경영진 설명은 앞부분만, 숫자는 최근 재무·가치·수익률."""
+    sections = snapshot.get("sections", {})
+    summary = {name: str((sections.get(name) or {}).get("summary") or "")[:1200]
+               for name in ("businessOverview", "segments", "mdna")}
+    valuation = sections.get("valuation") or {}
+    rows = (sections.get("coreFinancials") or {}).get("rows") or [{}]
+    return {"companyId": company_id, "priceDate": snapshot.get("priceDate"), **summary,
+            "latestFinancials": rows[0], "close": valuation.get("close"), "marketCap": valuation.get("marketCap"),
+            "annualMetrics": valuation.get("annualMetrics"),
+            "returns": (sections.get("priceHistory") or {}).get("returns")}
+
+
+def gms_text(instructions: str, data: dict, fields: list[str]) -> dict | None:
+    """가짜 엔진 문구를 GMS로 채운다. 키가 없거나 실패하면 None(가짜 문구 유지)."""
+    if not os.environ.get("GMS_KEY", "").strip():
+        return None
+    schema = {"type": "object", "additionalProperties": False, "required": fields,
+              "properties": {field: {"type": "string"} for field in fields}}
+    payload = {"model": LABEL_MODEL, "instructions": instructions, "store": False,
+               "input": json.dumps(data, ensure_ascii=False, default=str),
+               "text": {"format": {"type": "json_schema", "name": "fake_text", "strict": True, "schema": schema}}}
+    try:
+        answer = json.loads(output_text(ask_gms(payload)))
+    except (LabelError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Fake text from GMS skipped (%s)", type(exc).__name__)
+        return None
+    if not isinstance(answer, dict) or not all(isinstance(answer.get(f), str) and answer[f].strip() for f in fields):
+        return None
+    # 인용은 계약 형식으로만 붙인다: 모델이 쓴 대괄호는 지운다
+    return {field: re.sub(r"\s*\[[^\[\]]*\]", "", answer[field]).strip() for field in fields}
+
+
 def fake_small(req: SmallRequest) -> dict:
     scenario = os.environ.get("FAKE_SCENARIO", "")
     if scenario not in FAKE_SCENARIOS:
@@ -131,13 +196,13 @@ def fake_small(req: SmallRequest) -> dict:
         status = "DATA_INSUFFICIENT"
     referenced_paths = {ref["path"] for ref in references}
     excerpt = ", ".join(
-        f"{field}: {row[field]}" for field in DEBT_FIELDS
+        f"{DEBT_LABELS[field]}: {won(row[field])}" for field in DEBT_FIELDS
         if f"{FINANCIAL_ROW_PATH}/{field}" in referenced_paths
     )
     period = row.get("period")
     unit = req.snapshot.get("basis", {}).get("amountUnit")
     period_unit = " · ".join(part for part in (period, unit) if part)
-    return {
+    result = {
         "meta": req.meta,
         "companyId": req.companyId,
         "evaluationId": req.evaluationId,
@@ -179,6 +244,18 @@ def fake_small(req: SmallRequest) -> dict:
         ],
         "run": {"model": "fake", "promptVersion": "fake", "usage": {"inputTokens": 0, "outputTokens": 0}},
     }
+    # 후보가 될 수 있는 기업만 GMS로 문구를 채운다(판정·근거·상태는 가짜 엔진 그대로)
+    text = gms_text(SMALL_TEXT_PROMPT, snapshot_digest(req.companyId, req.snapshot), SMALL_TEXT_FIELDS) \
+        if status == "COMPARABLE" else None
+    if text:
+        result["valuation"] |= {"priceRationale": text["priceRationale"] + " [E01]",
+                                "assumptionImpact": text["assumptionImpact"]}
+        result["thesis"] |= {f: text[f] for f in THESIS_TEXT_FIELDS}
+        result["thesis"]["businessAndEarnings"] += " [E01]"
+        result["comparability"] |= {"reason": text["reason"], "keyUncertainty": text["keyUncertainty"]}
+        result["run"] = {"model": LABEL_MODEL, "promptVersion": FAKE_TEXT_PROMPT_VERSION,
+                         "usage": {"inputTokens": 0, "outputTokens": 0}}
+    return result
 
 
 def conditions_match(conditions: list[dict], evaluation: dict, company_id: str) -> bool:
@@ -251,6 +328,21 @@ def fake_large(req: LargeRequest) -> dict:
             batch_result = "NO_COMPARABLE"
 
     strict_full = req.meta.get("timeMode") == "STRICT" and completion == "FULL"
+    candidates = []
+    for e in picked:
+        company_id = e["companyId"]
+        evaluation = e.get("evaluation") or {}
+        text = gms_text(LARGE_TEXT_PROMPT, {"companyId": company_id, "valuation": evaluation.get("valuation"),
+                                            "thesis": evaluation.get("thesis"), "evidence": evaluation.get("evidence")},
+                        LARGE_TEXT_FIELDS)
+        row = {"companyId": company_id, "evaluationId": e["expectedEvaluationId"],
+               "selectionReason": f"가짜 응답 [{company_id}/E01]", "priceBasis": "가짜 응답",
+               "businessBasis": "가짜 응답", "keyRisks": "가짜 응답", "nextChecks": "가짜 응답",
+               "shareSummary": "가짜 응답"}
+        if text:
+            row |= text
+            row["selectionReason"] += f" [{company_id}/E01]"
+        candidates.append(row)
     return {
         "meta": req.meta,
         "selectionId": req.selectionId,
@@ -268,13 +360,7 @@ def fake_large(req: LargeRequest) -> dict:
             "failed": failed, "notEvaluated": not_evaluated, "reviewRequired": counts["REVIEW_REQUIRED"],
         },
         "summaryReason": "가짜 응답",
-        "candidates": [
-            {"companyId": e["companyId"], "evaluationId": e["expectedEvaluationId"],
-             "selectionReason": f"가짜 응답 [{e['companyId']}/E01]", "priceBasis": "가짜 응답",
-             "businessBasis": "가짜 응답", "keyRisks": "가짜 응답", "nextChecks": "가짜 응답",
-             "shareSummary": "가짜 응답"}
-            for e in picked
-        ],
+        "candidates": candidates,
         "verdicts": [
             {"companyId": e["companyId"], "evaluationId": e["expectedEvaluationId"],
              "verdict": "CANDIDATE" if e in picked else "NOT_APPLICABLE", "reason": "가짜 응답"}

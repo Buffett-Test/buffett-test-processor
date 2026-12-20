@@ -22,6 +22,7 @@ def default_status(company_id):
 
 def run_week():
     """Small을 돌리고, 실패한 Small은 runStatus FAILED로 Large에 넘긴다(평가 서비스가 하는 것처럼)."""
+    os.environ["GMS_KEY"] = ""  # 문구 채우기는 test_fake_gms_text.py가 본다
     entries = []
     for company_id in COMPANIES:
         entry = {"companyId": company_id, "expectedEvaluationId": f"EV-{company_id}",
