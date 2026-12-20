@@ -33,6 +33,7 @@ LARGE_MODEL = "gpt-6-sol"
 TIMEOUT_SECONDS = 300
 MAX_ATTEMPTS = 3  # Only for calls that were certainly not processed.
 MAX_WAIT_SECONDS = 60
+NO_UPSTREAM_ANSWER = (502, 504)  # The gateway forwarded the call, so the model may have processed and charged it.
 QUOTE_LENGTH = 300
 
 METRIC_UNITS = {"PER": ("MULTIPLE", "배"), "PBR": ("MULTIPLE", "배"), "ROE": ("RATIO", "%"), "FCF_YIELD": ("RATIO", "%")}
@@ -41,9 +42,22 @@ AVAILABILITY_METHODS = ("SOURCE_RECORD", "ARCHIVED_RESPONSE")
 COMPARABILITY = ("COMPARABLE", "DATA_INSUFFICIENT", "JUDGMENT_DEFERRED", "MINIMUM_CONDITION_FAILED")
 CONDITION_FIELDS = ("conditionId", "target", "criterion", "requiredEvidence")
 COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
-CITED_CANDIDATE_FIELDS = ("selectionReason", "priceBasis", "businessBasis", "keyRisks", "nextChecks")
-# Legal guideline §4. Words such as 매수청구권 and 매도가능증권 are ordinary accounting terms.
-ADVICE = re.compile(r"추천|목표 ?주가|매수(?!청구|선택)|매도(?!가능|청구)")
+# Distinguish investor instructions from disclosures about transactions and governance.
+ADVICE = re.compile(
+    r"목표\s*주가|(?:매수|매도|(?:종목|주식|이 회사|이 기업)(?:에|을|를)?\s*(?:투자|보유|매입|매각))"
+    r"(?:을|를|하는\s*것을)?\s*(?:강력\s*)?"
+    r"(?:추천|권유|권장|권합|권하|하세요|하십시오|하시기\s*바|하라|해야|합시다|적기|기회)"
+    r"|(?:종목|주식|이 기업|이 회사)(?:을|를)?\s*추천|추천\s*(?:종목|주식|기업)"
+    r"|(?:지금|즉시|당장)\s*(?:사세요|파세요|매수|매도|(?:사도|팔아도)\s*(?:좋|괜찮))"
+    r"|(?:^|[.!?]\s*|지금\s*|투자\s*|보유\s*|종목\s*|주식\s*)비중을?\s*(?:확대|축소)할\s*(?:시점|때)"
+    r"|투자(?:하세요|하십시오|하시기\s*바|를?\s*(?:추천|권합))"
+    r"|(?:매수|매도|투자)(?:할\s*만\s*(?:하다|합니다)|(?:할\s*만한|하기\s*좋은)\s*(?:종목|기업|주식|회사|가격|시점|때))"
+    r"|(?<!공개)(?:매수|매도)\s*의견"
+)
+AMBIGUOUS = re.compile(
+    r"(?<![가-힣])(?<!자사주 )(?<!자기주식 )(?<!장내 )(?<!장외 )매[수도](?!가능|청구|선택)"
+    r"|(?<![가-힣])추천(?!위원회)|비교\s*대상|(?<![가-힣])투자해야"
+)
 SHAPE_PROBLEM = "답이 지정된 JSON 스키마와 다르거나 중간에 끊겼다. 전체를 다시 작성한다."
 
 
@@ -149,10 +163,12 @@ def send(payload: dict) -> dict:
         wait = 5 * 2 ** attempt
         try:
             with OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-                result = json.load(response)
+                body = response.read()
             break
         except HTTPError as exc:
             exc.close()
+            if exc.code in NO_UPSTREAM_ANSWER:
+                raise JobFailure("LLM_RESULT_LOST", f"GMS 응답을 받지 못했습니다: HTTP {exc.code}") from None
             retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
             wait = int(retry_after) if retry_after.isdecimal() else wait
             unprocessed, reason = exc.code == 429, f"HTTP {exc.code}"
@@ -163,10 +179,17 @@ def send(payload: dict) -> dict:
             # The request was sent, so the call may have been processed and charged. Never send it again.
             raise JobFailure("LLM_RESULT_LOST", f"GMS 응답을 받지 못했습니다: {type(exc).__name__}") from None
         except ValueError:
-            raise JobFailure("LLM_RESULT_LOST", "GMS 응답이 JSON이 아닙니다") from None
+            # The header could not be built, so nothing was sent.
+            raise JobFailure("LLM_UNAVAILABLE", "GMS_KEY의 형식이 잘못됐습니다") from None
         if not unprocessed or attempt == MAX_ATTEMPTS:
             raise JobFailure("LLM_UNAVAILABLE", f"GMS 호출 실패: {reason}") from None
-        sleep(min(wait, MAX_WAIT_SECONDS))
+        wait = min(wait, MAX_WAIT_SECONDS)
+        LOGGER.warning("GMS %s, attempt %d/%d, retry in %ds", reason, attempt, MAX_ATTEMPTS, wait)
+        sleep(wait)
+    try:
+        result = json.loads(body)
+    except ValueError:
+        raise JobFailure("LLM_RESULT_LOST", "GMS 응답이 JSON이 아닙니다") from None
     if not isinstance(result, dict) or result.get("status") not in ("completed", "incomplete"):
         raise JobFailure("LLM_UNAVAILABLE", "GMS가 응답을 끝내지 못했습니다")
     return result
@@ -189,7 +212,7 @@ class Conversation:
                                 "schema": self.output.model_json_schema()}},
         })
         usage = result.get("usage") or {}
-        self.usage.update(inputTokens=usage.get("input_tokens", 0), outputTokens=usage.get("output_tokens", 0))
+        self.usage.update(inputTokens=usage.get("input_tokens") or 0, outputTokens=usage.get("output_tokens") or 0)
         answer = "".join(
             part.get("text", "")
             for message in result.get("output") or [] if message.get("type") == "message"
@@ -270,6 +293,21 @@ def citable_facts(snapshot: dict, as_of: str) -> tuple[dict, dict]:
         if name != "companyNews":
             visit(section, f"/sections/{name}", field_sources.get("/sections"))
     return facts, origins
+
+
+def split_valueless_rows(facts: dict) -> tuple[dict, list[str]]:
+    """Facts without the list rows that hold only a period, and a label for each of those rows.
+
+    Such a row says that a value is missing. Quoted as evidence it would show the reader a bare period.
+    """
+    rows = {}
+    for path in facts:
+        row, _, key = path.rpartition("/")
+        if row.rpartition("/")[2].isdecimal():
+            rows.setdefault(row, set()).add(key)
+    empty = {row for row, keys in rows.items() if keys <= {"period", "periodType"}}
+    return ({path: value for path, value in facts.items() if path.rpartition("/")[0] not in empty},
+            [f"{row} ({facts.get(row + '/period', '기간 없음')})" for row in rows if row in empty])
 
 
 def common_metrics(snapshot: dict, facts: dict) -> tuple[list[dict], dict[str, str]]:
@@ -370,7 +408,244 @@ def same_text(text: str) -> str:
     return " ".join(text.split())
 
 
+TAG = re.compile(r"\[(?:[^\[\]/\s]+/)?E\d+\]")
+INTERNAL = re.compile(
+    r"\b(?:Small|Large|COMPARABLE|REVIEW_REQUIRED|NOT_APPLICABLE|DATA_INSUFFICIENT|"
+    r"JUDGMENT_DEFERRED|MINIMUM_CONDITION_FAILED|PARTIAL|FULL|CANDIDATE)(?![A-Za-z_])"
+    r"|스냅샷|/sections/|평가\s*배치|배치\s*결과|비교\s*대상\s*중\s*일부가?\s*(?:제외|빠)"
+    r"|(?:평가|비교)에서\s*(?:빠진|제외)|예상\s*수익률|적정\s*주가"
+    r"|(?:평가|비교)(?:한|한 전체| 대상(?:인)?)\s*\d+\s*(?:곳|개사|개 기업|개 종목)"
+    r"|(?:평가|비교)한\s*기업(?:은|이| 수는)?\s*(?:총\s*)?\d+\s*(?:곳|개사|개)"
+    r"|\d+\s*(?:곳|개사|개 기업|개 종목)(?:을|를| 중| 가운데)?\s*(?:평가|비교)"
+)
+CURRENT_METRIC_FIELDS = ("priceRationale", "priceBasis", "shareSummary")
+METRIC_CLAIM = re.compile(
+    r"(?<![A-Za-z_])(PER|PBR|ROE|FCF_YIELD|FCF 수익률)(?:은|는|이|가)?\s*[:=]?\s*"
+    r"(?:약\s*)?([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(배|%)?"
+)
+
+
+def has_body(text: str) -> bool:
+    return any(char.isalpha() for char in TAG.sub("", text))
+
+
+def reader_problems(field: str, text: str) -> list[str]:
+    if match := ADVICE.search(text) or INTERNAL.search(text):
+        return [f"{field}에 이용자에게 노출할 수 없는 표현이 있다: {match[0]}"]
+    return []
+
+
+def wording_suggestions(fields: dict[str, str | None]) -> list[str]:
+    return [f"{field}의 '{match[0]}'가 투자 권유나 내부 용어로 읽히지 않도록 뜻을 분명히 한다."
+            for field, text in fields.items() if text and (match := AMBIGUOUS.search(text))
+            and not ADVICE.search(text) and not INTERNAL.search(text)]
+
+
+def other_metric_context(text: str, match: re.Match, period: str | None) -> bool:
+    """Scope qualifiers to this figure so a prior-year comparison or a scenario cannot mask a current claim."""
+    sentence = re.split(r"[.!?](?!\d)|현재|올해|이번|확정", text[:match.start()])[-1]
+    before = re.split(r"[,;]|보다|대비", sentence)[-1][-24:]
+    after = re.split(r"[.!?,;]|이며|이고|지만|\[|PER|PBR|ROE|FCF", text[match.end():], maxsplit=1)[0][:30]
+    if re.search(r"TTM|추정|가정|분기|과거|평균|정상화|예상|동종|업종|경쟁|타사|전년|작년|지난해|전기(?:\s|말)|\d년 전|향후|내년", before):
+        return True
+    years = re.findall(r"FY(\d{4})|(\d{4})년", before)
+    if years and period and "".join(years[-1]) not in period:
+        return True
+    scenario = r"(?<![반측화표국전방])면(?=[\s,]|$)|경우|가정|전제|더라도|[할될질] 때|(?:감소|증가|하락|상승|둔화|악화|초과|미달|지속)\s*시(?:에|\s|$)"
+    return bool(re.search(scenario, sentence)
+                or re.search(scenario + r"|시에는|철회 조건|는지|여부|적이? 있|목표|^\s*보다|^\s*(?:이상\s*)?(?:높|낮)은", after))
+
+
+def metric_mismatches(field: str, text: str, metrics: list[dict], company: str = "") -> list[tuple[bool, str]]:
+    """Explicit figures of a fixed metric that differ from it (True) or lack its citation (False)."""
+    found = []
+    for match in METRIC_CLAIM.finditer(text):
+        name, number, unit = match.groups()
+        if name == "FCF 수익률":
+            name = "FCF_YIELD"
+        metric = next((m for m in metrics if m.get("name") == name), None)
+        if not metric or metric.get("value") is None:
+            continue
+        if other_metric_context(text, match, metric.get("period")):
+            continue
+        value = Decimal(number.replace(",", ""))
+        expected = Decimal(str(metric["value"]))
+        comparison = re.match(r"\s*(미만|이하|이상|초과)", text[match.end():])
+        if comparison:
+            agrees = {"미만": expected < value, "이하": expected <= value,
+                      "이상": expected >= value, "초과": expected > value}[comparison[1]]
+        else:
+            agrees = abs(value - expected) <= Decimal("0.5").scaleb(value.as_tuple().exponent)
+        tags = [f"[{company}{item}]" for item in metric.get("evidenceIds", [])]
+        if (unit and unit != metric["unit"]) or not agrees:
+            found.append((True, f"{field}의 {name} {match[2]}{unit or ''}: 현재 값이면 확정값 {expected}{metric['unit']}로 고친다. "
+                                "가정·과거·다른 기업의 값이면 계산은 남기고 그 뜻이 드러나게 쓴다."))
+        elif not field.endswith("shareSummary") and not any(tag in text for tag in tags):
+            found.append((False, f"{field}의 {name}에는 해당 지표의 근거 {' '.join(tags)}를 인용한다."))
+    return found
+
+
+def metric_problems(field: str, text: str, metrics: list[dict], company: str = "") -> list[str]:
+    """Only a wrong current figure in the price judgment or the public one-liner is a reason to fail."""
+    if field.rpartition(".")[2] not in CURRENT_METRIC_FIELDS:
+        return []
+    return [message for wrong, message in metric_mismatches(field, text, metrics, company) if wrong]
+
+
+def metric_suggestions(fields: dict[str, str | None], metrics: list[dict], company: str = "") -> list[str]:
+    """Wording cannot always tell a scenario from a current figure, so other mismatches are only sent back."""
+    return [message for field, text in fields.items() if text
+            for wrong, message in metric_mismatches(field, text, metrics, company)
+            if not (wrong and field.rpartition(".")[2] in CURRENT_METRIC_FIELDS)]
+
+
 # Small
+
+FINANCIAL_FIELDS = {
+    "revenue": "매출액", "operatingIncome": "영업이익", "netIncome": "순이익",
+    "netIncomeControlling": "지배주주 순이익", "equityControlling": "지배주주 자본",
+    "totalAssets": "자산총계", "totalEquity": "자본총계", "totalLiabilities": "부채총계",
+    "borrowings": "차입금", "cash": "현금", "cfo": "영업현금흐름", "cfi": "투자현금흐름",
+    "cff": "재무현금흐름", "capex": "유형·무형자산 취득",
+}
+BALANCE_FIELDS = ("equityControlling", "totalAssets", "totalEquity", "totalLiabilities", "borrowings", "cash")
+MARKET_FIELDS = {"/sections/valuation/marketCap": "시가총액", "/sections/valuation/close": "종가"}
+DOCUMENT_FIELDS = ("/summary", "/relatedTransactions", "/internalControlOpinion", "/convertibles", "/title")
+
+
+# What each screening metric measures; the snapshot names them by code and gives the unit.
+SCREENING_LABELS = {
+    "PER": "최근 4분기 PER", "PBR": "최근 분기 말 PBR", "ROE": "최근 4분기 순이익 기준 ROE",
+    "OPERATING_INCOME": "최근 4분기 영업이익", "NET_INCOME_TO_OPERATING_INCOME": "최근 4분기 영업이익 대비 순이익",
+    "TOTAL_EQUITY": "자본총계", "DEBT_RATIO": "부채비율", "DEBT_RATIO_CHANGE": "부채비율 변화(직전 사업연도 말 대비)",
+    "INTEREST_COVERAGE": "영업이익 ÷ 이자 지급액", "ANNUAL_YEARS": "연간 재무가 있는 사업연도 수",
+    "PER_NORMALIZED_5Y": "5개 연도 평균 순이익 기준 PER", "ROIC_5Y_AVG": "5개 연도 평균 ROIC",
+    "OPERATING_MARGIN_5Y_AVG": "5개 연도 평균 영업이익률", "OPERATING_MARGIN_RANGE_5Y": "5개 연도 영업이익률 최고·최저 차이",
+    "OPERATING_MARGIN_PERCENTILE_5Y": "5개 연도 중 영업이익률이 최근 4분기 이하인 연도 비율",
+    "ROE_5Y_AVG": "5개 연도 평균 ROE", "ROE_RANGE_5Y": "5개 연도 ROE 최고·최저 차이",
+    "OPERATING_PROFIT_YEARS_5Y": "5개 연도 중 영업이익 흑자 연수", "NET_INCOME_POSITIVE_YEARS_5Y": "5개 연도 중 순이익 흑자 연수",
+    "FCF_POSITIVE_YEARS_5Y": "5개 연도 중 투자 후 현금흐름 흑자 연수",
+    "CFO_TO_NET_INCOME_5Y": "5개 연도 순이익 합계 대비 영업현금흐름 합계",
+    "CFO_NEGATIVE_LAST2": "최근 2개 사업연도 중 영업현금흐름 적자 연수",
+    "OPERATING_MARGIN_CHANGE_YOY": "분기 영업이익률 변화(전년 동기 대비)", "REVENUE_GROWTH_YOY": "분기 매출 증가율(전년 동기 대비)",
+    "IMPROVED_QUARTERS_4Q": "최근 4분기 중 영업이익이 전년 동기보다 늘어난 분기 수",
+    "DECLINED_QUARTERS_4Q": "최근 4분기 중 영업이익이 전년 동기보다 줄어든 분기 수",
+    "PROFITABLE_QUARTERS_4Q": "최근 4분기 중 영업이익 흑자 분기 수",
+}
+ANNUAL_LABELS = {"PER": "PER", "PBR": "PBR", "ROE": "ROE", "ROIC": "ROIC", "FCF_YIELD": "FCF 수익률"}
+POINT_METRICS = ("DEBT_RATIO_CHANGE", "OPERATING_MARGIN_RANGE_5Y", "ROE_RANGE_5Y", "OPERATING_MARGIN_CHANGE_YOY")
+DIVIDEND_FIELDS = {"perShare": ("주당 배당금", "원"), "total": ("배당금 총액", "KRW"),
+                   "yield": ("공시 배당수익률", "RATIO"), "payoutRatio": ("배당성향", "RATIO")}
+LABEL_KEYS = ("/period", "/periodType", "/scope", "/unit", "/name", "/formula")
+RAW_WON = re.compile(r"(?<![\d,.])-?\d[\d,]{8,}원")
+
+
+def round_won(text: str) -> str:
+    """Amounts of 1억 won or more written out to the won, in 조 and 억."""
+    def shorten(match):
+        amount = int(match[0][:-1].replace(",", ""))
+        return won(amount) if abs(amount) >= 10**8 else match[0]
+    return RAW_WON.sub(shorten, text)
+
+
+def measure(value, unit: str) -> str | None:
+    """A snapshot number in the form readers see, or None for a unit without one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if unit in ("KRW", "원"):
+        return won(value) if unit == "KRW" and abs(value) >= 10**8 else f"{value:,}원"
+    suffix = {"MULTIPLE": "배", "RATIO": "%", "POINT": "%포인트", "COUNT": ""}.get(unit)
+    if suffix is None:
+        return None
+    shown = (Decimal(str(value)) * (100 if unit in ("RATIO", "POINT") else 1)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    text = f"{shown:,.2f}".rstrip("0").rstrip(".")
+    return ("0" if text == "-0" else text) + suffix
+
+
+def known_figure(path: str, facts: dict, snapshot: dict) -> tuple[str, str, str, str] | None:
+    """Period, label with value, unit and scope of one snapshot value whose meaning is fixed."""
+    value = facts.get(path)
+    basis = snapshot.get("basis") or {}
+    in_won = basis.get("currency", "KRW") == "KRW" and basis.get("amountUnit", "WON") == "WON"
+    scope = {"CONSOLIDATED": "연결", "SEPARATE": "별도"}.get(basis.get("consolidation"), "범위 확인 불가")
+    if path in MARKET_FIELDS:
+        shown, label = measure(value, "원" if path.endswith("/close") else "KRW"), MARKET_FIELDS[path]
+        return (snapshot["priceDate"], f"{label} {shown}", "원", scope) if in_won and shown and snapshot.get("priceDate") else None
+    row, _, key = path.rpartition("/")
+    period, period_type = facts.get(row + "/period"), facts.get(row + "/periodType")
+    if not period:
+        return None
+    if re.fullmatch(r"/sections/coreFinancials/rows/\d+", row):
+        kind = {"CUMULATIVE": " 누계", "QUARTER": " 단일 분기", "FY": ""}.get(period_type)
+        if key not in FINANCIAL_FIELDS or kind is None or not in_won or type(value) is not int:
+            return None
+        if key in BALANCE_FIELDS and kind:
+            kind = " 말"
+        return period + kind, f"{FINANCIAL_FIELDS[key]} {measure(value, 'KRW')}", "원", scope
+    if re.fullmatch(r"/sections/shareholderReturns/dividends/\d+", row):
+        kind = {"CUMULATIVE": " 누계", "FY": ""}.get(period_type)
+        if key not in DIVIDEND_FIELDS or kind is None:
+            return None
+        label, unit = DIVIDEND_FIELDS[key]
+        shown = measure(value, unit)
+        if not shown or (unit in ("KRW", "원") and not in_won):
+            return None
+        period = f"FY{period}" if re.fullmatch(r"\d{4}", period) else period
+        return period + kind, f"{label} {shown}", {"원": "원/주", "KRW": "원"}.get(unit, "%"), ""
+    if match := re.fullmatch(r"/sections/valuation/(screening|annual)Metrics/\d+", row):
+        name, unit = facts.get(row + "/name"), facts.get(row + "/unit")
+        label = (SCREENING_LABELS if match[1] == "screening" else ANNUAL_LABELS).get(name)
+        row_scope = facts.get(row + "/scope") or ""
+        if label and key == "reason" and isinstance(value, str):
+            return period, f"{label} 산출 불가: {round_won(value)}", "산출 불가", row_scope
+        shown = measure(value, "POINT" if name in POINT_METRICS and unit == "RATIO" else unit) if key == "value" else None
+        if label and shown:
+            return period, f"{label} {shown}", {"KRW": "원", "MULTIPLE": "배", "RATIO": "%", "COUNT": "개"}[unit], row_scope
+    return None
+
+
+def known_excerpt(paths: list[str], facts: dict, snapshot: dict) -> tuple[str, str] | None:
+    """The excerpt and period of evidence that rests only on figures of fixed meaning, written from the source.
+
+    Paths of the same rows' periods and names may come along. Never guess a missing row or scale.
+    """
+    figures = [known_figure(path, facts, snapshot) for path in dict.fromkeys(paths) if not path.endswith(LABEL_KEYS)]
+    if not figures or None in figures:
+        return None
+    periods, texts, units, scopes = zip(*figures)
+    return (" · ".join(f"{period} {text}" for period, text in zip(periods, texts)),
+            " · ".join(", ".join(dict.fromkeys(filter(None, part))) for part in (periods, units, scopes) if any(part)))
+
+
+FIGURE = re.compile(r"(?P<sign>(?<![\w.)])[-−+])?(?P<number>(?:\d[\d,]*(?:\.\d+)?\s*[조억만]\s*)+(?:\d[\d,]*(?=\s*[원주]))?|\d[\d,]*(?:\.\d+)?)\s*(?P<percent>%)?")
+PERIOD_WORDS = re.compile(r"FY\d{4}|\d{4}Q\d|\d{4}[-./]\d{1,2}(?:[-./]\d{1,2})?|\d{4}년|\d{1,2}월|\d{1,2}일|\d분기|\d+개\s*(?:사업)?연도")
+DECREASE = re.compile(r"적자|손실|감소|하락|축소|유출|낮|줄")
+SCALES = {"조": 10**12, "억": 10**8, "만": 10**4, "": 1}
+
+
+def unsupported_figures(item: dict, facts: dict) -> list[str]:
+    """Numbers in the model's own wording that none of the evidence's source values gives."""
+    values = [facts.get(path) for path in item["paths"]]
+    amounts = [Decimal(str(value)) for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    written = {number.replace(",", "") for value in values if isinstance(value, str)
+               for number in re.findall(r"\d[\d,]*(?:\.\d+)?", value)}
+    text, found = PERIOD_WORDS.sub(" ", item["excerpt"]), []
+    for match in FIGURE.finditer(text):
+        shown, step = Decimal(0), Decimal(1)
+        for number, scale in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*([조억만]?)", match["number"]):
+            digits = Decimal(number.replace(",", ""))
+            shown += digits * SCALES[scale]
+            step = Decimal(1).scaleb(digits.as_tuple().exponent) * SCALES[scale]
+        if match["number"].replace(",", "").strip() in written:
+            continue
+        factor = 100 if match["percent"] else 1
+        near = [amount for amount in amounts if -step / 2 <= abs(amount) * factor - shown < step]  # Rounded or cut off.
+        signs = [amount for amount in near if (amount >= 0 and match["sign"] not in ("-", "−"))
+                 or (amount < 0 and (match["sign"] in ("-", "−") or DECREASE.search(text)))]
+        if not signs:
+            found.append(match[0].strip())
+    return found
+
 
 def applicable_conditions(conditions: list[dict], company_id: str) -> list[dict]:
     return [condition for condition in conditions if condition.get("target") in ("ALL", company_id)]
@@ -382,6 +657,32 @@ def valid_conditions(conditions) -> bool:
             and all(isinstance(condition, dict) and all(isinstance(condition.get(key), str) and condition[key].strip()
                                                         for key in CONDITION_FIELDS) for condition in conditions)
             and len({condition["conditionId"] for condition in conditions}) == len(conditions))
+
+
+def condition_conflict(conditions: list[dict], checks: list[dict], metrics: list[dict]) -> bool:
+    """Only compare unambiguous single-metric thresholds. Free-form criteria stay with the reviewers."""
+    by_id = {c["conditionId"]: c["criterion"].strip() for c in conditions}
+    for check in checks:
+        if check.get("result") not in ("MET", "VIOLATED"):
+            continue
+        match = re.fullmatch(
+            r"(PER|PBR|ROE|FCF_YIELD)\s*(?:(<=|>=|<|>)\s*)?([+-]?\d+(?:\.\d+)?)\s*(배|%)?\s*(이하|이상|미만|초과)?",
+            by_id.get(check.get("conditionId"), ""))
+        if not match:
+            continue
+        name, symbol, number, unit, word = match.groups()
+        if bool(symbol) == bool(word) or (unit or "배") != METRIC_UNITS[name][1]:
+            continue
+        metric = next((m for m in metrics if m.get("name") == name), None)
+        if not metric or metric.get("value") is None or not set(metric.get("evidenceIds") or []).intersection(
+                check.get("evidenceIds") or []):
+            return True
+        op = symbol or {"이하": "<=", "이상": ">=", "미만": "<", "초과": ">"}[word]
+        value, limit = Decimal(str(metric["value"])), Decimal(number)
+        met = {"<": value < limit, ">": value > limit, "<=": value <= limit, ">=": value >= limit}[op]
+        if met != (check["result"] == "MET"):
+            return True
+    return False
 
 
 def small_texts(document: dict) -> dict[str, str | None]:
@@ -396,15 +697,20 @@ def drop_unused_evidence(document: dict):
     document["evidence"] = [item for item in document["evidence"] if item["id"] in used]
 
 
-def small_problems(document: dict, facts: dict, metric_ids: set[str], conditions: list[dict]) -> list[str]:
+def small_problems(document: dict, facts: dict, metrics: list[dict], conditions: list[dict]) -> list[str]:
     """Reasons the evaluation service or the contract would not accept the document."""
     problems = []
     texts = small_texts(document)
     ids = [item["id"] for item in document["evidence"]]
+    metric_ids = {item for metric in metrics for item in metric["evidenceIds"]}
     known = metric_ids | set(ids)
     for field, text in texts.items():
-        if field != "thesis.conditionalOutlook" and not (text or "").strip():
-            problems.append(f"{field}가 비어 있다.")
+        if text is None:
+            continue
+        if not has_body(text) or company_citations(text):
+            problems.append(f"{field}에 설명 문장과 기업 ID 없는 인용 형식이 필요하다.")
+        problems.extend(reader_problems(field, text))
+        problems.extend(metric_problems(field, text, metrics))
         unknown = sorted(set(citations(text)) - known)
         if unknown:
             problems.append(f"{field}가 evidence에 없는 근거 {', '.join(unknown)}을 인용했다.")
@@ -414,11 +720,23 @@ def small_problems(document: dict, facts: dict, metric_ids: set[str], conditions
         missing = [path for path in item["paths"] if path not in facts]
         if missing or not item["paths"]:
             problems.append(f"근거 {item['id']}의 paths가 원본 자료에 없다: {', '.join(missing) or '빈 목록'}")
-        if not item["excerpt"].strip():
-            problems.append(f"근거 {item['id']}의 excerpt가 비어 있다.")
+        if not item["excerpt"].strip() or not item["periodUnit"].strip():
+            problems.append(f"근거 {item['id']}의 excerpt 또는 periodUnit이 비어 있다.")
+        paths = item["paths"]
+        if (any(p.endswith(DOCUMENT_FIELDS) and isinstance(facts.get(p), str) for p in paths)
+                and any(isinstance(facts.get(p), (int, float)) for p in paths)):
+            problems.append(f"근거 {item['id']}의 문장 발췌와 숫자 경로를 별도 근거로 분리한다.")
 
     comparability = document["comparability"]
     status = comparability["status"]
+    price_ids = {METRIC_EVIDENCE[name] for name in ("PER", "PBR", "FCF_YIELD")} & metric_ids
+    price_ids.update(item["id"] for item in document["evidence"]
+                     if any(path in MARKET_FIELDS and type(facts.get(path)) is int and facts[path] > 0
+                            for path in item["paths"]))
+    if document["valuation"]["priceAttractiveness"] != "UNASSESSABLE" and not (
+            price_ids & set(citations(document["valuation"]["priceRationale"]))):
+        problems.append("priceRationale에 기준 시점 종가·시가총액 또는 확정 PER·PBR·FCF_YIELD 근거가 필요하다. "
+                        "가격 근거를 확보할 수 없으면 UNASSESSABLE로 고친다.")
     if status == "COMPARABLE":
         if document["valuation"]["priceAttractiveness"] == "UNASSESSABLE":
             problems.append("가격 매력이 UNASSESSABLE이면 COMPARABLE일 수 없다.")
@@ -426,6 +744,8 @@ def small_problems(document: dict, facts: dict, metric_ids: set[str], conditions
                      ("valuation.priceRationale", "thesis.businessAndEarnings", "thesis.counterEvidence")
                      if not citations(texts[field])]
     checks = comparability["conditionChecks"]
+    if condition_conflict(conditions, checks, metrics):
+        problems.append("필수조건 판정이 확정 지표 값 또는 근거 ID와 다르다. 기준과 단위를 확인한다.")
     if sorted(check["conditionId"] for check in checks) != sorted(c["conditionId"] for c in conditions):
         problems.append("conditionChecks가 필수조건 목록과 일대일로 맞지 않는다.")
     for check in checks:
@@ -438,14 +758,20 @@ def small_problems(document: dict, facts: dict, metric_ids: set[str], conditions
 
 
 def false_quotes(document: dict, facts: dict) -> list[dict]:
-    """Evidence on text fields whose excerpt is not in that text. Amounts are reworded, so they are not compared."""
+    """Omissions may skip source text, never reverse it or reuse the same span twice."""
     found = []
     for item in document["evidence"]:
         values = [facts.get(path) for path in item["paths"]]
         if values and all(isinstance(value, str) for value in values):
-            original = same_text(" ".join(values))
-            if not all(same_text(part) in original for part in re.split(r"…|\.\.\.", item["excerpt"])):
+            remaining = same_text(" ".join(values))
+            parts = [same_text(p) for p in re.split(r"…|\.\.\.", item["excerpt"]) if p.strip()]
+            if not parts:
                 found.append(item)
+            for part in parts:
+                _, matched, remaining = remaining.partition(part)
+                if not matched:
+                    found.append(item)
+                    break
     return found
 
 
@@ -474,14 +800,13 @@ def closest_passage(item: dict, facts: dict) -> str:
     return ("" if whole.startswith(best) else "…") + best + ("" if whole.endswith(best) else "…")
 
 
-def small_suggestions(document: dict, facts: dict, metric_paths: dict[str, str]) -> list[str]:
+def small_suggestions(document: dict, metrics: list[dict], metric_paths: dict[str, str]) -> list[str]:
     """Worth a repair call, but not a reason to fail the company."""
-    quotes = [f"근거 {item['id']}의 excerpt가 원문과 다르다. 글자 그대로 복사한다." for item in false_quotes(document, facts)]
     # The evaluation service recomputes a common metric only where its own evidence ID is cited.
     restated = [f"근거 {item['id']}이 확정 지표 {name}를 다시 적었다. 그 값과 경로를 빼고 본문에서 [{METRIC_EVIDENCE[name]}]로 인용한다."
                 for item in document["evidence"] for name, path in metric_paths.items() if path in item["paths"]]
-    return quotes + restated + [f"{field}에 투자 권유로 읽히는 표현이 있다: {match[0]}"
-                                for field, text in small_texts(document).items() if (match := ADVICE.search(text or ""))]
+    texts = small_texts(document)
+    return restated + wording_suggestions(texts) + metric_suggestions(texts, metrics)
 
 
 def evaluate_small(payload: dict, conversation: Conversation) -> dict:
@@ -492,43 +817,82 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         raise JobFailure("INPUT_INVALID", "스냅샷의 기업·스냅샷 ID 또는 마감이 요청과 다릅니다")
     if not valid_conditions(payload.get("conditions") or []):
         raise JobFailure("INPUT_INVALID", "승인 조건의 필드가 빠졌거나 ID가 중복됐습니다")
-    facts, origins = citable_facts(snapshot, meta["asOf"])
-    metrics, metric_paths = common_metrics(snapshot, facts)
-    metric_ids = {METRIC_EVIDENCE[name] for name in metric_paths}
+    try:
+        # Everything read from the snapshot's structure, before a call is paid for.
+        sources = {source["sourceId"]: source for source in reversed(snapshot["sources"])}
+        if not isinstance(snapshot["sections"], dict) or not isinstance(snapshot["fieldSources"], dict):
+            raise TypeError("sections and fieldSources must be objects")
+        facts, origins = citable_facts(snapshot, meta["asOf"])
+        facts, missing = split_valueless_rows(facts)
+        metrics, metric_paths = common_metrics(snapshot, facts)
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
     given = "\n\n".join((
         to_json({"companyId": company_id, "asOf": meta["asOf"], "priceDate": snapshot.get("priceDate"),
                  "basis": snapshot.get("basis")}),
         "## 필수조건\n\n" + to_json(conditions),
         "## 확정 지표\n\n" + "\n".join(to_json(metric) for metric in metrics),
+        "## 원본값 자동 발췌 가능 항목\n\n" + ", ".join([*FINANCIAL_FIELDS, "marketCap", "close", "screeningMetrics의 value·reason",
+                                                     *(f"dividends의 {key}" for key in DIVIDEND_FIELDS)]),
+        "## 값이 제공되지 않은 항목\n\n" + ("\n".join(missing) or "없음"),
         "## 원본 자료\n\n" + "\n".join(f"{path} = {to_json(value)}" for path, value in facts.items()),
     ))
 
+    written = set()  # Evidence of the last checked answer whose excerpt came from the source, not from the model.
+
+    def misquoted(document):
+        return [item for item in false_quotes(document, facts) if item["id"] not in written]
+
     def check(output) -> tuple[dict | None, list[str], list[str]]:
+        written.clear()
         if output is None:
             return None, [SHAPE_PROBLEM], []
         document = rewrite(output.model_dump())
         drop_unused_evidence(document)
-        return document, small_problems(document, facts, metric_ids, conditions), small_suggestions(document, facts, metric_paths)
+        problems = []
+        for item in document["evidence"]:
+            rendered = known_excerpt(item["paths"], facts, snapshot)
+            if rendered:
+                item["excerpt"], item["periodUnit"] = rendered
+                written.add(item["id"])
+                continue
+            item["excerpt"] = re.sub(r"^\s*원본값\s*[:：]\s*", "", item["excerpt"])
+            if item["excerpt"].strip() == "원본값":
+                problems.append(f"근거 {item['id']}은 자동 발췌할 수 없다. 원본을 직접 인용한다.")
+            elif item["paths"] and all(path.endswith(LABEL_KEYS) for path in item["paths"]):
+                problems.append(f"근거 {item['id']}의 paths에 기간이나 이름만 있고 값의 경로가 없다.")
+            elif any(not isinstance(facts.get(path), str) for path in item["paths"]):
+                if wrong := unsupported_figures(item, facts):
+                    problems.append(f"근거 {item['id']}의 숫자 {', '.join(wrong)}가 paths의 원본 값과 다르다. 발췌와 그에 의존한 주장을 함께 고친다.")
+                item["excerpt"] = round_won(item["excerpt"])
+        problems.extend(small_problems(document, facts, metrics, conditions))
+        for item in misquoted(document):
+            problems.append(f"근거 {item['id']}가 원문과 다르다. 발췌와 그에 의존한 주장·판정을 함께 고친다."
+                            + (" 표의 행이나 칸을 건너뛴 자리에 …를 넣는다." if "|" in item["excerpt"] else ""))
+        return document, problems, small_suggestions(document, metrics, metric_paths)
 
-    def review(answer, problems):
+    def review(answer, document, problems):
+        # Passage candidates are for review only. Never expose them in a failure message or patch a final claim.
+        if document is not None:
+            answer = to_json(document)
+            problems = problems + [f"{item['id']} 원문 후보: {to_json(closest_passage(item, facts))}"
+                                   for item in misquoted(document)]
         return conversation.ask(f"# 검증 입력\n\n{given}\n\n# 검증 대상 초안\n\n{answer}{failure_notes(problems)}")
 
     answer, output = conversation.ask(f"# 기업 평가 입력\n\n{given}")
-    _, problems, suggestions = check(output)
-    answer, output = review(answer, problems + suggestions)
+    document, problems, suggestions = check(output)
+    answer, output = review(answer, document, problems + suggestions)
     document, problems, suggestions = check(output)
     if problems or suggestions:
         reviewed, reviewed_problems = document, problems
-        _, output = review(answer, problems + suggestions)
+        _, output = review(answer, document, problems + suggestions)
         document, problems, _ = check(output)
         if problems and not reviewed_problems:
             document, problems = reviewed, []  # Only the wording needed repair and the repair broke the document.
     if problems:
         raise JobFailure("OUTPUT_INVALID" if document is None else "VERIFICATION_FAILED", " ".join(problems)[:500])
 
-    for item in false_quotes(document, facts):
-        item["excerpt"] = closest_passage(item, facts)
     cited = []
     for m in metrics:
         if path := metric_paths.get(m["name"]):
@@ -536,7 +900,6 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
             scope = f" ({m['scope']})" if m["scope"] else ""
             cited.append({"id": METRIC_EVIDENCE[m["name"]], "paths": [path, *inputs], "periodUnit": f"{m['period']} · {m['unit']}",
                           "excerpt": f"{m['name']} {m['value']}{m['unit']} = {formula}{scope}"})
-    sources = {source["sourceId"]: source for source in reversed(snapshot["sources"])}
     evidence = []
     for item in cited + document["evidence"]:
         references = [{"sourceId": source_id, "path": path}
@@ -564,11 +927,13 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
 # Large
 
 def conditions_match(conditions: list[dict], evaluation: dict, company_id: str) -> bool:
-    expected_ids = {condition["conditionId"]
-                    for condition in applicable_conditions(conditions, company_id)}
+    applicable = applicable_conditions(conditions, company_id)
+    expected_ids = {condition["conditionId"] for condition in applicable}
     comparability = evaluation.get("comparability") or {}
     checks = comparability.get("conditionChecks") or []
     if len(checks) != len(expected_ids) or {check.get("conditionId") for check in checks} != expected_ids:
+        return False
+    if condition_conflict(applicable, checks, evaluation["metrics"]):
         return False
     if comparability.get("status") != "COMPARABLE":
         return True
@@ -607,7 +972,18 @@ def document_problem(entry: dict, meta: dict) -> str | None:
             and all(isinstance(document.get(key), list) for key in ("metrics", "evidence"))):
         return "평가 문서의 필수 항목이 빠짐"
     comparability, linked = document["comparability"], set()
+    if comparability.get("status") == "COMPARABLE":
+        for section, schema in (("valuation", Valuation), ("thesis", Thesis)):
+            for field in schema.model_fields:
+                if field == "conditionalOutlook":
+                    continue
+                value = document[section].get(field)
+                if not isinstance(value, str) or not has_body(value):
+                    return f"비교 가능한 문서의 {section}.{field} 설명이 빠짐"
     for item in document["evidence"]:
+        if not isinstance(item, dict) or any(not isinstance(item.get(key), str) or not item[key].strip()
+                                             for key in ("id", "periodUnit", "excerpt")):
+            return "근거 ID·기간과 단위·발췌 중 빠진 항목이 있음"
         references = item.get("references") or []
         if not all(isinstance(ref, dict) and isinstance(ref.get("sourceId"), str) and ref["sourceId"].strip()
                    and isinstance(ref.get("path"), str) and ref["path"].startswith("/") for ref in references):
@@ -708,7 +1084,34 @@ def selection_result(payload: dict, verdicts: list[dict], candidates: list[dict]
     }
 
 
-def large_problems(document: dict, evidence: dict[str, set[str]]) -> list[str]:
+def large_suggestions(document: dict, evidence: dict[str, set[str]], metrics: dict[str, list[dict]]) -> list[str]:
+    """Keep invalid internal citations out of the result even when the repair fails."""
+    suggestions = wording_suggestions({"summaryReason": document["summaryReason"]})
+    for candidate in document["candidates"]:
+        company_id = candidate["companyId"]
+        texts = {f"{company_id}.{field}": text for field, text in candidate.items() if field != "companyId"}
+        suggestions.extend(wording_suggestions(texts))
+        suggestions.extend(metric_suggestions(texts, metrics.get(company_id, []), company_id + "/"))
+    for row in document["verdicts"]:
+        company_id = row["companyId"]
+        suggestions.extend(metric_suggestions({f"{company_id}.reason": row["reason"]}, metrics.get(company_id, []), company_id + "/"))
+    selected = {row["companyId"] for row in document["verdicts"] if row["verdict"] == "CANDIDATE"}
+    rejected = {row["companyId"] for row in document["verdicts"] if row["verdict"] == "NOT_APPLICABLE"}
+    if not selected or not rejected:
+        document["boundary"] = "없음"
+        return suggestions
+    boundary = document["boundary"]
+    refs = company_citations(boundary)
+    companies = {company for company, _ in refs}
+    if (not has_body(boundary) or not companies & selected or not companies & rejected
+            or not companies <= selected | rejected or citations(boundary)
+            or any(item not in evidence.get(company, ()) for company, item in refs)):
+        suggestions.append("boundary에 선정·미선정 기업 양쪽의 유효한 인용과 판단을 가른 차이가 필요하다.")
+        document["boundary"] = "선정 경계 확인 불가"
+    return suggestions
+
+
+def large_problems(document: dict, evidence: dict[str, set[str]], metrics: dict[str, list[dict]]) -> list[str]:
     problems = []
     judged = [item["companyId"] for item in document["verdicts"]]
     if sorted(judged) != sorted(evidence):
@@ -727,16 +1130,24 @@ def large_problems(document: dict, evidence: dict[str, set[str]]) -> list[str]:
         unknown = [f"{company}/{item}" for company, item in cited if item not in evidence.get(company, ())]
         if unknown:
             problems.append(f"{company_id}의 {field}가 없는 근거 {', '.join(unknown)}을 인용했다.")
-        if field in CITED_CANDIDATE_FIELDS and company_id not in {company for company, _ in cited}:
-            problems.append(f"{company_id}의 {field}에 해당 기업의 근거 인용이 없다.")
-        if not text.strip():
-            problems.append(f"{company_id}의 {field}가 비어 있다.")
-        if field != "reason" and (match := ADVICE.search(text)):
-            problems.append(f"{company_id}의 {field}에 투자 권유로 읽히는 표현이 있다: {match[0]}")
-    if not document["summaryReason"].strip():
-        problems.append("summaryReason이 비어 있다.")
-    if match := ADVICE.search(document["summaryReason"]):
-        problems.append(f"summaryReason에 투자 권유로 읽히는 표현이 있다: {match[0]}")
+        if field == "shareSummary":
+            if TAG.search(text):
+                problems.append(f"{company_id}의 shareSummary에는 인용을 넣지 않는다.")
+        elif citations(text) or {company for company, _ in cited} != {company_id}:
+            problems.append(f"{company_id}의 {field}에는 해당 기업의 근거만 하나 이상 인용한다.")
+        if not has_body(text):
+            problems.append(f"{company_id}의 {field}에 인용 외의 설명이 필요하다.")
+        if field != "reason":
+            problems.extend(reader_problems(f"{company_id}의 {field}", text))
+        problems.extend(metric_problems(f"{company_id}.{field}", text, metrics.get(company_id, []), company_id + "/"))
+    summary = document["summaryReason"]
+    if not selected and re.search(r"골랐|선정했|선정하였|뽑았", summary):
+        problems.append("후보가 없으므로 선정했다는 표현을 뺀다.")
+    if selected and re.search(r"후보(?:가|는)?\s*(?:없|0곳)", summary):
+        problems.append("선정한 후보가 있으므로 후보가 없다는 표현을 뺀다.")
+    if not has_body(summary) or TAG.search(summary):
+        problems.append("summaryReason은 인용 없는 설명 문장이어야 한다.")
+    problems.extend(reader_problems("summaryReason", summary))
     return problems
 
 
@@ -748,9 +1159,10 @@ def evaluate_large(payload: dict, conversation: Conversation) -> dict:
     if not comparable:
         return selection_result(payload, [], [], not_compared, "비교할 수 있는 기업이 없다.", "없음",
                                 conversation.run(LARGE_PROMPT_VERSION))
-    evidence, documents = {}, []
+    evidence, documents, metrics = {}, [], {}
     for entry in comparable:
         evaluation = entry["evaluation"]
+        metrics[entry["companyId"]] = evaluation["metrics"]
         citable = [item for item in evaluation["evidence"] if item.get("references")]
         evidence[entry["companyId"]] = {item["id"] for item in citable}
         documents.append(to_json({
@@ -763,15 +1175,24 @@ def evaluate_large(payload: dict, conversation: Conversation) -> dict:
 
     def check(output):
         if output is None:
-            return None, [SHAPE_PROBLEM]
+            return None, [SHAPE_PROBLEM], []
         document = rewrite(output.model_dump())
-        return document, large_problems(document, evidence)
+        return document, large_problems(document, evidence, metrics), large_suggestions(document, evidence, metrics)
 
     answer, output = conversation.ask(given)
-    document, problems = check(output)
-    if problems:
-        _, output = conversation.ask(f"{given}\n\n# 이전 답\n\n{answer}{failure_notes(problems)}")
-        document, problems = check(output)
+    document, problems, suggestions = check(output)
+    if problems or suggestions:
+        if not problems:
+            suggestions.append("기존 기업별 판정과 후보는 그대로 두고 지적한 부분만 고친다.")
+        _, output = conversation.ask(f"{given}\n\n# 이전 답\n\n{answer}{failure_notes(problems + suggestions)}")
+        repaired, errors, _ = check(output)
+        if problems:
+            document, problems = repaired, errors
+        elif not errors:
+            # A wording or boundary repair must never reverse a valid investment decision.
+            original = {row["companyId"]: row["verdict"] for row in document["verdicts"]}
+            if original == {row["companyId"]: row["verdict"] for row in repaired["verdicts"]}:
+                document = repaired
     if problems:
         raise JobFailure("OUTPUT_INVALID" if document is None else "VERIFICATION_FAILED", " ".join(problems)[:500])
 
