@@ -960,6 +960,71 @@ class FailurePathTests(unittest.TestCase):
         self.assertIn("7s", lines[0])
 
 
+class ReportExcerptTests(unittest.TestCase):
+    """보고서 요약 대신 쓰는 원문 발췌(결정 기록 46절)가 빠짐없이 전달되고 어느 보고서인지 남는지 본다."""
+
+    Q3, H1, FY = "3분기보고서(2026-09-30 기준)", "반기보고서(2026-06-30 기준)", "사업보고서(2025-12-31 기준)"
+    FIELDS = [(name, "summary") for name in (
+        "segments", "businessOverview", "operatingTrends", "rnd", "industryChanges", "mdna", "contingencies",
+        "sanctions", "disclosures", "subsequentEvents")] + [
+        ("shareholderReturns", "convertibles"), ("audit", "internalControlOpinion"), ("governance", "relatedTransactions")]
+
+    def request(self):
+        request = small_request()
+        body = request["snapshot"]
+        for source_id, kind, end in (("S1", "Q3", "2026-09-30"), ("S3", "H1", "2026-06-30"), ("S4", "FY", "2025-12-31")):
+            body["sources"] = [s for s in body["sources"] if s["sourceId"] != source_id]
+            body["sources"].append(source(source_id, "2026-11-17T00:00:00+09:00", reportType=kind, periodEnd=end))
+        for name, field in self.FIELDS:
+            body["sections"][name] = {"presence": "PRESENT", field: f"{name} 원문 첫 문장.\n둘째 문장."}
+            body["fieldSources"][f"/sections/{name}"] = {"mdna": ["S4"], "industryChanges": ["S1", "S3"]}.get(name, ["S1"])
+        return request
+
+    def evidence(self, path, period_unit, excerpt):
+        draft = small_draft()
+        draft["evidence"][1].update(paths=[path], periodUnit=period_unit, excerpt=excerpt)
+        with gms(draft, draft) as model:
+            result = evaluation.evaluate("small", self.request())
+        self.assertEqual(model.replies, [])
+        return next(item for item in result["evidence"] if item["id"] == "E12"), model
+
+    def test_every_excerpt_reaches_the_model_verbatim_with_its_report(self):
+        _, model = self.evidence("/sections/mdna/summary", "FY2025", "mdna 원문 첫 문장.")
+        self.assertEqual(len(model.sent), 2)
+        for sent in model.sent:
+            for name, field in self.FIELDS:
+                path = f"/sections/{name}/{field}"
+                self.assertIn(f"{path} = {evaluation.to_json(f'{name} 원문 첫 문장.' + chr(10) + '둘째 문장.')}", sent["input"])
+                report = {"mdna": self.FY, "industryChanges": f"{self.Q3}, {self.H1}"}.get(name, self.Q3)
+                self.assertIn(f"{path}: {report}", sent["input"])
+
+    def test_any_excerpt_can_be_cited_with_its_source(self):
+        for name, field in self.FIELDS:
+            with self.subTest(section=name):
+                path = f"/sections/{name}/{field}"
+                item, _ = self.evidence(path, "연결", f"{name} 원문 첫 문장.")
+                expected = {"mdna": ["S4"], "industryChanges": ["S1", "S3"]}.get(name, ["S1"])
+                self.assertEqual(item["references"], [{"sourceId": s, "path": path} for s in expected])
+                self.assertEqual(item["excerpt"], f"{name} 원문 첫 문장.")
+
+    def test_the_report_name_is_written_by_code(self):
+        item, _ = self.evidence("/sections/operatingTrends/summary", "사업보고서 기재 · 원재료 가격", "operatingTrends 원문 첫 문장.")
+        self.assertEqual(item["periodUnit"], f"{self.Q3} · 원재료 가격")
+        self.assertEqual(item["source"], f"S1 {self.Q3}")
+        item, _ = self.evidence("/sections/mdna/summary", f"{self.FY} · FY2025 · 연결", "mdna 원문 첫 문장.")
+        self.assertEqual(item["periodUnit"], f"{self.FY} · FY2025 · 연결")
+
+    def test_a_comparison_names_both_reports(self):
+        item, _ = self.evidence("/sections/industryChanges/summary", "산업 설명", "industryChanges 원문 첫 문장.")
+        self.assertEqual(item["periodUnit"], f"{self.Q3}, {self.H1} · 산업 설명")
+        self.assertEqual(item["source"], f"S1 {self.Q3}, S3 {self.H1}")
+
+    def test_an_unknown_report_type_is_not_guessed(self):
+        self.assertIsNone(evaluation.report_name({"kind": "DART_REPORT", "reportType": "OTHER", "periodEnd": "2026-09-30"}))
+        self.assertIsNone(evaluation.report_name({"kind": "DART_REPORT", "reportType": "Q3"}))
+        self.assertIsNone(evaluation.report_name({"kind": "KRX_PRICE", "reportType": None}))
+
+
 class EngineTests(unittest.TestCase):
     def test_fake_engine_stays_the_default(self):
         with patch.dict(os.environ, {"GMS_KEY": KEY}), gms() as model:
