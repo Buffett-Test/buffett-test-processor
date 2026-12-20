@@ -52,7 +52,7 @@ python -m uvicorn main:app --port 8000
 
 ## 로컬 검증
 
-`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 라벨링은 `python -B -m unittest discover -s tests -p test_company_labels.py -q`로 GMS 없이 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `b841294e9021cb1043de8909a91df9e196997dcc`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
+`python -B test_main.py` 및 `python -B -m unittest discover -s tests -p test_evaluation_contract.py -q`로 스모크와 고정 운영 계약을 검사한다. 라벨링은 `python -B -m unittest discover -s tests -p test_company_labels.py -q`로 GMS 없이 검사한다. 가짜 엔진 시나리오와 문구 채우기는 `python -B -m unittest discover -s tests -p "test_fake_*.py" -q`로 GMS 없이 검사한다. 계약 원본은 형제 `buffett-test-architecture`의 고정 커밋 `b841294e9021cb1043de8909a91df9e196997dcc`이며, 다른 위치는 `BUFFETT_CONTRACT_ROOT`로 지정한다.
 
 B01의 복구 검증은 별도의 `postgres:19` 컨테이너에서 실행한다. 테스트 전용 데이터베이스 `processor_b01_test`와 역할 `b01_owner`(마이그레이션 및 세션 종료를 수행하는 테스트 관리자), `b01_app`(위 런타임 권한)을 사용한다. 임시 데이터 디렉터리와 `127.0.0.1`의 별도 포트(5432 초과)를 사용한다. 마이그레이션 및 권한 적용 후 로컬 테스트 환경에만 각각 `PROCESSOR_TEST_ADMIN_DATABASE_URL`과 `PROCESSOR_TEST_DATABASE_URL`을 설정한다. URL은 해당 테스트 포트와 두 역할을 각각 명시한다.
 
@@ -65,3 +65,21 @@ python -B -m unittest discover -s tests -p test_job_recovery.py -q
 동시 실행 변경(2026-12-11) 뒤 로컬 검증: 스모크 통과, 운영 계약 11건, PostgreSQL 19 복구 10건(동시 실행 상한 5, 동시 호출의 재시작 유실 처리, 세션 유실 시 동시 호출의 늦은 결과 차단 포함) 통과, 필수 스킵 0건. 복구 테스트는 3회 반복해 모두 통과했다.
 
 B01 로컬 승인 근거는 스모크 통과, 운영 계약 11건과 PostgreSQL 19.0 복구 7건 통과(필수 스킵 0건)다. 단일 관리자 장애에서 수동 재시작 복구도 로컬에서 확인했다. 공유 Compose 기동, 자동 재시작 및 M1의 게시·공지·차단 통합은 실행 대기 중이다.
+
+## 가짜 엔진 시나리오 (M1-02 검증용)
+
+환경변수 `FAKE_SCENARIO`로 가짜 Small 결과를 바꿔 게시 결정의 두 경우를 실제 흐름에서 재현한다. 비우면 기존 가짜 엔진이고, 다른 값이면 Small이 실패한다. 실제 모델로 바꾸면(B06) 함께 없앤다.
+
+| 값 | 결과 |
+| --- | --- |
+| `NO_CANDIDATES` | 모든 기업이 비교 가능·가격 매력 낮음 → `FULL`·`NO_CANDIDATES_AMONG_COMPARED`, 정상 0개(링크 없는 공지) |
+| `PARTIAL` | 기본 상태가 `JUDGMENT_DEFERRED`인 기업의 Small이 실패 → `PARTIAL`·`SELECTED`, 게시하지 않음 |
+
+## 가짜 엔진 문구 채우기 (시연용)
+
+`GMS_KEY`가 있으면 가짜 엔진의 판정·상태·근거는 그대로 두고 문구만 GMS(`gpt-6-luna`, `fake-text-v1`)로 채운다.
+
+- Small: 기본 상태가 `COMPARABLE`인 기업만 스냅샷 요약(사업 개요·부문·경영진 설명 앞부분, 최근 재무, 가치 지표, 수익률)을 읽고 가격 판단·논지·비교 이유를 쓴다.
+- Large: 뽑힌 후보(최대 3곳)마다 Small 문서를 읽고 후보 이유·가격·사업 근거·위험·다음 확인·한 줄 요약을 쓴다.
+- 모델이 쓴 대괄호 인용은 지우고 계약 형식(`[E01]`, `[기업ID/E01]`)만 붙인다. 키가 없거나 GMS가 실패하면 기존 "가짜 응답" 문구를 쓴다.
+- 근거 발췌는 `차입금: 15.8조 원, 자본총계: 309.1조 원`처럼 조·억 원 단위로 쓴다.
