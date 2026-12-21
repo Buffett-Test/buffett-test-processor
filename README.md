@@ -33,7 +33,7 @@ python -m uvicorn main:app --port 8000
 
 ### 실제 모델 평가
 
-`PROCESSOR_ENGINE=gms`이면 Small은 `gpt-6-luna`, Large는 `gpt-6-sol`을 GMS Responses API로 부른다. 키는 `GMS_KEY`로만 받는다. 값이 `fake`·`gms`가 아니면 서버가 뜨지 않는다. 프롬프트는 `prompts/`에 있고 `run.promptVersion`에 내용 해시가 붙는다.
+`PROCESSOR_ENGINE=gms`이면 Small은 `gpt-6-luna`, Large는 `gpt-6-sol`을 GMS Responses API로 부른다. 키는 `GMS_KEY`로만 받는다. 값이 `fake`·`gms`가 아니면 서버가 뜨지 않는다. `GMS_KEY`에는 키를 쉼표로 여러 개 넣을 수 있다(`GMS_KEY=키1,키2`). GMS가 HTTP 오류로 거절하면(크레딧 부족 등) 같은 요청을 다음 키로 한 번 더 보내고, 이후 호출은 그 키로 계속한다(재시작하면 첫 키부터). 거절된 요청은 처리되지 않아 과금되지 않는다. 처리됐을 수 있는 502·504와 연결 끊김·시간 초과는 키를 바꾸지 않는다. 키는 로그에 남기지 않고 몇 번째 키인지만 남긴다. 라벨링과 가짜 엔진 문구도 같은 규칙이다. 프롬프트는 `prompts/`에 있고 `run.promptVersion`에 내용 해시가 붙는다.
 
 - Small은 초안, 원본 대조, 필요할 때 수정 1회로 기업당 2~3회 호출한다. Large는 1회이고 검증에 걸리면 1회 더 부른다.
 - ID, 공통 지표 값, 출처 연결, 집계, 게시 플래그는 코드가 채운다. 근거 발췌 중 재무 금액, 종가·시가총액, 선별 지표, 배당도 코드가 원본 값으로 쓴다. 나머지 숫자 근거는 원본 값과 다르면 거절한다. 마감까지 가용했음을 확인할 수 없는 자료와 기업 뉴스는 모델 입력에서 뺀다.

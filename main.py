@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 import psycopg
 from pydantic import BaseModel, Field
 
-from evaluation import applicable_conditions, evaluate, selection_result, split_entries, valid_batch
+from evaluation import GMS_KEY_INDEX, applicable_conditions, evaluate, gms_keys, next_gms_key, selection_result, split_entries, valid_batch
 from jobs import JobRunner, PostgresJobs
 
 
@@ -156,7 +156,7 @@ def snapshot_digest(company_id: str, snapshot: dict) -> dict:
 
 def gms_text(instructions: str, data: dict, fields: list[str]) -> dict | None:
     """가짜 엔진 문구를 GMS로 채운다. 키가 없거나 실패하면 None(가짜 문구 유지)."""
-    if not os.environ.get("GMS_KEY", "").strip():
+    if not gms_keys():
         return None
     schema = {"type": "object", "additionalProperties": False, "required": fields,
               "properties": {field: {"type": "string"} for field in fields}}
@@ -393,22 +393,27 @@ def label_schema(labels: list[str], evidence_ids: list[str]) -> dict:
 
 
 def ask_gms(payload: dict) -> dict:
-    key = os.environ.get("GMS_KEY", "").strip()
-    if not key:
+    keys = gms_keys()
+    if not keys:
         raise LabelError(503, "LLM_UNAVAILABLE", "GMS_KEY가 설정되지 않았습니다")
-    request = Request(GMS_URL, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
-                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
-    try:
-        # ponytail: 소켓 대기 시간 제한이라 응답이 조금씩 오면 더 걸릴 수 있다. Responses API는 끝난 뒤 한 번에 주므로 충분하다.
-        with urlopen(request, timeout=LABEL_TIMEOUT_SECONDS) as response:
-            result = json.load(response)
-    except HTTPError as exc:
-        exc.close()
-        raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: HTTP {exc.code}") from None
-    except (URLError, TimeoutError, OSError) as exc:
-        raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: {type(exc).__name__}") from None
-    except ValueError:
-        raise LabelError(503, "LLM_UNAVAILABLE", "GMS 응답이 JSON이 아닙니다") from None
+    for untried in range(len(keys) - 1, -1, -1):
+        request = Request(GMS_URL, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
+                          headers={"Content-Type": "application/json",
+                                   "Authorization": "Bearer " + keys[GMS_KEY_INDEX[0] % len(keys)]})
+        try:
+            # ponytail: 소켓 대기 시간 제한이라 응답이 조금씩 오면 더 걸릴 수 있다. Responses API는 끝난 뒤 한 번에 주므로 충분하다.
+            with urlopen(request, timeout=LABEL_TIMEOUT_SECONDS) as response:
+                result = json.load(response)
+            break
+        except HTTPError as exc:
+            exc.close()
+            if not untried:
+                raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: HTTP {exc.code}") from None
+            next_gms_key(keys, exc.code)
+        except (URLError, TimeoutError, OSError) as exc:
+            raise LabelError(503, "LLM_UNAVAILABLE", f"GMS 호출 실패: {type(exc).__name__}") from None
+        except ValueError:
+            raise LabelError(503, "LLM_UNAVAILABLE", "GMS 응답이 JSON이 아닙니다") from None
     if not isinstance(result, dict) or result.get("status") != "completed":
         raise LabelError(503, "LLM_UNAVAILABLE", "GMS가 응답을 끝내지 못했습니다")
     return result
