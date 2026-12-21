@@ -34,6 +34,18 @@ TIMEOUT_SECONDS = 300
 MAX_ATTEMPTS = 3  # Only for calls that were certainly not processed.
 MAX_WAIT_SECONDS = 60
 NO_UPSTREAM_ANSWER = (502, 504)  # The gateway forwarded the call, so the model may have processed and charged it.
+GMS_KEY_INDEX = [0]  # The key in use (GMS_KEY=key1,key2). Moves on when GMS refuses a key and stays there until restart.
+
+
+def gms_keys() -> list[str]:
+    return [key.strip() for key in os.environ.get("GMS_KEY", "").split(",") if key.strip()]
+
+
+def next_gms_key(keys: list[str], refused: int) -> None:
+    """Switch to the next key after GMS refused the current one. A refused call was not processed, so it is not charged."""
+    GMS_KEY_INDEX[0] = (GMS_KEY_INDEX[0] + 1) % len(keys)
+    LOGGER.warning("GMS refused key %d (HTTP %d), switching to key %d", (GMS_KEY_INDEX[0] - 1) % len(keys) + 1,
+                   refused, GMS_KEY_INDEX[0] + 1)
 QUOTE_LENGTH = 300
 
 METRIC_UNITS = {"PER": ("MULTIPLE", "배"), "PBR": ("MULTIPLE", "배"), "ROE": ("RATIO", "%"), "FCF_YIELD": ("RATIO", "%")}
@@ -154,13 +166,16 @@ LARGE_PROMPT, LARGE_PROMPT_VERSION = load_prompt("large")
 # Model calls
 
 def send(payload: dict) -> dict:
-    key = os.environ.get("GMS_KEY", "").strip()
-    if not key:
+    keys = gms_keys()
+    if not keys:
         raise JobFailure("LLM_UNAVAILABLE", "GMS_KEY가 설정되지 않았습니다")
-    request = Request(GMS_URL, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
-                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    attempt, untried = 0, len(keys) - 1
+    while True:
+        attempt += 1
         wait = 5 * 2 ** attempt
+        request = Request(GMS_URL, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST",
+                          headers={"Content-Type": "application/json",
+                                   "Authorization": "Bearer " + keys[GMS_KEY_INDEX[0] % len(keys)]})
         try:
             with OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
                 body = response.read()
@@ -169,6 +184,10 @@ def send(payload: dict) -> dict:
             exc.close()
             if exc.code in NO_UPSTREAM_ANSWER:
                 raise JobFailure("LLM_RESULT_LOST", f"GMS 응답을 받지 못했습니다: HTTP {exc.code}") from None
+            if untried:
+                untried, attempt = untried - 1, attempt - 1
+                next_gms_key(keys, exc.code)
+                continue
             retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
             wait = int(retry_after) if retry_after.isdecimal() else wait
             unprocessed, reason = exc.code == 429, f"HTTP {exc.code}"
