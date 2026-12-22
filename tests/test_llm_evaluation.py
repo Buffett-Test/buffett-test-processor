@@ -1069,10 +1069,10 @@ class SmallInputContextTests(unittest.TestCase):
         self.assertEqual(len({sent["input"].split("## 확정 지표")[1].split("## 원본 자료")[0] for sent in model.sent}), 1)
         return result, model.sent[0]["input"]
 
-    def equity_request(self, consolidation="CONSOLIDATED", **equity):
+    def equity_request(self, basis="CONSOLIDATED", **equity):
         request = small_request()
         body = request["snapshot"]
-        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": consolidation}
+        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": basis}
         body["sections"]["coreFinancials"]["rows"][0].update(equity)
         return request
 
@@ -1111,6 +1111,12 @@ class SmallInputContextTests(unittest.TestCase):
     def test_separate_statements_have_no_minority_note(self):
         note = self.note(self.equity_request("SEPARATE", totalEquity=2000, equityControlling=1000))
         self.assertNotIn("비지배", note)
+    def test_a_latest_year_from_separate_statements_has_no_minority_note(self):
+        for consolidation, noted in (("SEPARATE", False), ("CONSOLIDATED", True), (None, True)):
+            with self.subTest(consolidation):
+                request = self.equity_request(totalEquity=2000, equityControlling=1000, consolidation=consolidation)
+                self.assertEqual("비지배" in self.note(request), noted)
+
     def context_request(self, issues=None, **outlook):
         request = small_request()
         if issues is not None:

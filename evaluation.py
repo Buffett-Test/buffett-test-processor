@@ -435,6 +435,8 @@ def cash_flow_scope_note(snapshot: dict, facts: dict) -> str:
     label, share = "자본 기준 비지배지분 비율(참고값)", "확인 불가"
     if years:
         year = max(years)  # An older year never stands in for the latest one.
+        if rows[years[year]].get("consolidation") == "SEPARATE":  # The metric then rests on separate statements too.
+            return ""
         total, own = (facts.get(f"/sections/coreFinancials/rows/{years[year]}/{key}")
                       for key in ("totalEquity", "equityControlling"))
         if type(total) is int and type(own) is int and total > 0:
