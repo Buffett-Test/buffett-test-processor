@@ -356,6 +356,10 @@ def split_valueless_rows(facts: dict) -> tuple[dict, list[str]]:
             [f"{row} ({facts.get(row + '/period', '기간 없음')})" for row in rows if row in empty])
 
 
+COMPANY_TYPES = {"GENERAL": "일반", "CYCLICAL": "사이클", "BANK_INSURANCE": "은행·보험",
+                 "CAPITAL_MARKETS": "증권·자본시장", "HOLDING": "지주"}
+
+
 def calendar_date(value) -> date | None:
     try:
         return date.fromisoformat(value)
@@ -363,8 +367,9 @@ def calendar_date(value) -> date | None:
         return None
 
 
-def reference_context(snapshot: dict, cutoff: datetime) -> str:
-    """What helps to read the material but has no source to cite: separate statements, the sector and its search period.
+def reference_context(snapshot: dict, cutoff: datetime, screening=None) -> str:
+    """What helps to read the material but has no source to cite: separate statements, the company type, the sector and
+    its search period.
 
     Only known codes and formats pass, rewritten in our words. A correction filed after the cutoff must not even be
     hinted at, so every other issue is dropped without a trace.
@@ -376,6 +381,9 @@ def reference_context(snapshot: dict, cutoff: datetime) -> str:
             if match := re.fullmatch(r"fnlttSinglAcntAll (\d{4})\.(0[1-9]|1[0-2])", str(issue.get("data"))):
                 separate.add((int(match[1]), int(match[2])))
     lines = [f"- {year}년 {month}월 자료는 별도 재무" for year, month in sorted(separate)]
+    company_type = screening.get("companyType") if isinstance(screening, dict) else None
+    if isinstance(company_type, str) and company_type in COMPANY_TYPES:
+        lines.append(f"- 기업 유형(사전 선별의 분류): {COMPANY_TYPES[company_type]}")
     outlook = outlook if isinstance(outlook, dict) else {}
     sector, period = outlook.get("sector"), outlook.get("period")
     if isinstance(sector, str) and re.fullmatch(r"[가-힣A-Za-z0-9·&/ ]{1,20}", sector):
@@ -668,7 +676,7 @@ def metric_suggestions(fields: dict[str, str | None], metrics: list[dict], compa
 REFERENCE_GUIDE = (
     "자료의 범위와 한계를 이해하는 데만 쓴다. 출처가 연결되지 않아 evidence의 paths나 excerpt에 넣을 수 없고, "
     "이것만으로 주장·등급·판정을 정하지 않는다. 별도 재무로 적힌 기간은 연결 기간과 범위가 달라, 그 기간이 든 비교나 "
-    "여러 해 지표는 어긋날 수 있다. 업종은 잠정 분류라 사업 내용은 원본 자료로 확인한다.")
+    "여러 해 지표는 어긋날 수 있다. 업종과 기업 유형은 잠정 분류라 사업 내용은 원본 자료로 확인한다.")
 FINANCIAL_FIELDS = {
     "revenue": "매출액", "operatingIncome": "영업이익", "netIncome": "순이익",
     "netIncomeControlling": "지배주주 순이익", "equityControlling": "지배주주 자본",
@@ -1003,7 +1011,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         recent = recent_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
         scope_note = cash_flow_scope_note(snapshot, facts)
-        context = reference_context(snapshot, cutoff)
+        context = reference_context(snapshot, cutoff, payload.get("screeningContext"))
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
