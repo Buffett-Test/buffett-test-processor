@@ -572,6 +572,40 @@ class SmallEvaluationTests(unittest.TestCase):
             with self.subTest(shown):
                 self.assertEqual(self.numeric_evidence(paths, "원본값: 지어낸 값 77.7%")["excerpt"], shown)
 
+    def test_excerpt_states_the_years_a_metric_really_used(self):
+        row = "/sections/valuation/screeningMetrics/0"
+        used = {"name": "ROIC_5Y_AVG", "value": 0.161397, "unit": "RATIO", "period": "FY2023~FY2025", "periodType": "FY_AVG",
+                "scope": "연결", "attribution": "TOTAL", "yearsUsed": 3,
+                "excludedYears": [{"period": "FY2022", "reasonCode": "VALUE_MISSING"}]}
+        labels = [f"{row}/{key}" for key in ("attribution", "yearsUsed", "excludedYears/0/period", "excludedYears/0/reasonCode")]
+        missing = {"value": None, "reason": "값 없음", "reasonCode": "VALUE_MISSING"}
+        old = {key: value for key, value in used.items() if key not in ("attribution", "yearsUsed", "excludedYears")}
+        for metric, paths, shown in (
+                (used, [f"{row}/value"], "FY2023~FY2025 3개 연도 평균 ROIC 16.14%"),
+                (used, [f"{row}/value", *labels], "FY2023~FY2025 3개 연도 평균 ROIC 16.14%"),
+                ({**used, "name": "OPERATING_PROFIT_YEARS_5Y", "value": 2, "unit": "COUNT"}, [f"{row}/value"],
+                 "FY2023~FY2025 3개 연도 중 영업이익 흑자 연수 2"),
+                ({**used, **missing}, [f"{row}/reason", f"{row}/reasonCode"], "FY2023~FY2025 3개 연도 평균 ROIC 산출 불가: 값 없음"),
+                ({**used, **missing, "yearsUsed": 0}, [f"{row}/reason"], "FY2023~FY2025 여러 연도 평균 ROIC 산출 불가: 값 없음"),
+                (old, [f"{row}/value"], "FY2023~FY2025 5개 연도 평균 ROIC 16.14%")):  # Snapshots made before the field.
+            with self.subTest(shown, paths=len(paths)):
+                snapshot = {"sections": {"valuation": {"screeningMetrics": [metric]}}}
+                facts = {f"{row}/{key}": value for key, value in metric.items() if key != "excludedYears"}
+                facts |= {f"{row}/excludedYears/0/{key}": value for key, value in used["excludedYears"][0].items()}
+                self.assertEqual(shown, evaluation.known_excerpt(paths, facts, snapshot)[0])
+        self.assertIsNone(evaluation.known_excerpt(labels, facts, snapshot))  # A description is not evidence by itself.
+
+    def test_excerpt_scope_follows_the_statement_of_each_row(self):
+        row = "/sections/coreFinancials/rows/0"
+        snapshot = {"basis": {"consolidation": "CONSOLIDATED"}}
+        for consolidation, scope in (("SEPARATE", "별도"), ("CONSOLIDATED", "연결"), (None, "연결")):
+            facts = {f"{row}/period": "FY2024", f"{row}/periodType": "FY", f"{row}/cfo": 540700000000}
+            if consolidation:
+                facts[f"{row}/consolidation"] = consolidation
+            with self.subTest(consolidation):
+                self.assertEqual(("FY2024 영업현금흐름 5,407억원", f"FY2024 · 원 · {scope}"),
+                                 evaluation.known_excerpt([f"{row}/cfo", f"{row}/consolidation"], facts, snapshot))
+
     def test_balances_are_not_called_cumulative(self):
         request = small_request()
         request["snapshot"]["sections"]["coreFinancials"]["rows"][0].update(

@@ -704,7 +704,8 @@ ANNUAL_LABELS = {"PER": "PER", "PBR": "PBR", "ROE": "ROE", "ROIC": "ROIC", "FCF_
 POINT_METRICS = ("DEBT_RATIO_CHANGE", "OPERATING_MARGIN_RANGE_5Y", "ROE_RANGE_5Y", "OPERATING_MARGIN_CHANGE_YOY")
 DIVIDEND_FIELDS = {"perShare": ("주당 배당금", "원"), "total": ("배당금 총액", "KRW"),
                    "yield": ("공시 배당수익률", "RATIO"), "payoutRatio": ("배당성향", "RATIO")}
-LABEL_KEYS = ("/period", "/periodType", "/scope", "/unit", "/name", "/formula")
+LABEL_KEYS = ("/period", "/periodType", "/scope", "/unit", "/name", "/formula",
+              "/attribution", "/consolidation", "/yearsUsed", "/excludedYears", "/reasonCode")
 RAW_WON = re.compile(r"(?<![\d,.])-?\d[\d,]{8,}원")
 
 
@@ -749,6 +750,8 @@ def known_figure(path: str, facts: dict, snapshot: dict) -> tuple[str, str, str,
             return None
         if key in BALANCE_FIELDS and kind:
             kind = " 말"
+        # A consolidated company's row may come from separate statements. Older snapshots do not say.
+        scope = {"CONSOLIDATED": "연결", "SEPARATE": "별도"}.get(facts.get(row + "/consolidation"), scope)
         return period + kind, f"{FINANCIAL_FIELDS[key]} {measure(value, 'KRW')}", "원", scope
     if re.fullmatch(r"/sections/shareholderReturns/dividends/\d+", row):
         kind = {"CUMULATIVE": " 누계", "FY": ""}.get(period_type)
@@ -763,6 +766,9 @@ def known_figure(path: str, facts: dict, snapshot: dict) -> tuple[str, str, str,
     if match := re.fullmatch(r"/sections/valuation/(screening|annual)Metrics/\d+", row):
         name, unit = facts.get(row + "/name"), facts.get(row + "/unit")
         label = (SCREENING_LABELS if match[1] == "screening" else ANNUAL_LABELS).get(name)
+        years = facts.get(row + "/yearsUsed")
+        if label and type(years) is int:  # Years without a comparable value are left out of the five.
+            label = label.replace("5개 연도", f"{years}개 연도" if years else "여러 연도")
         row_scope = facts.get(row + "/scope") or ""
         if label and key == "reason" and isinstance(value, str):
             return period, f"{label} 산출 불가: {round_won(value)}", "산출 불가", row_scope
