@@ -6,7 +6,7 @@ fixable mistake is repaired instead of costing the batch its publication.
 """
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 from http.client import HTTPException
@@ -356,6 +356,36 @@ def split_valueless_rows(facts: dict) -> tuple[dict, list[str]]:
             [f"{row} ({facts.get(row + '/period', '기간 없음')})" for row in rows if row in empty])
 
 
+def calendar_date(value) -> date | None:
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def reference_context(snapshot: dict, cutoff: datetime) -> str:
+    """What helps to read the material but has no source to cite: separate statements, the sector and its search period.
+
+    Only known codes and formats pass, rewritten in our words. A correction filed after the cutoff must not even be
+    hinted at, so every other issue is dropped without a trace.
+    """
+    issues, outlook = snapshot.get("issues"), (snapshot.get("sections") or {}).get("sectorOutlook")
+    separate = set()
+    for issue in issues if isinstance(issues, list) else []:
+        if isinstance(issue, dict) and issue.get("code") == "SEPARATE_FALLBACK":
+            if match := re.fullmatch(r"fnlttSinglAcntAll (\d{4})\.(0[1-9]|1[0-2])", str(issue.get("data"))):
+                separate.add((int(match[1]), int(match[2])))
+    lines = [f"- {year}년 {month}월 자료는 별도 재무" for year, month in sorted(separate)]
+    outlook = outlook if isinstance(outlook, dict) else {}
+    sector, period = outlook.get("sector"), outlook.get("period")
+    if isinstance(sector, str) and re.fullmatch(r"[가-힣A-Za-z0-9·&/ ]{1,20}", sector):
+        lines.append(f"- 업종(잠정 분류): {sector}")
+    start, end = (calendar_date(period.get(key)) for key in ("from", "to")) if isinstance(period, dict) else (None, None)
+    if start and end and start <= end <= cutoff.date():
+        lines.append(f"- 업종 동향 조회 기간: {start} ~ {end}")
+    return "\n".join(lines)
+
+
 def common_metrics(snapshot: dict, facts: dict) -> tuple[list[dict], dict[str, str]]:
     """The four common metrics from ``annualMetrics`` and the snapshot path of each available one."""
     rows = ((snapshot.get("sections") or {}).get("valuation") or {}).get("annualMetrics") or []
@@ -568,6 +598,10 @@ def metric_suggestions(fields: dict[str, str | None], metrics: list[dict], compa
 
 # Small
 
+REFERENCE_GUIDE = (
+    "자료의 범위와 한계를 이해하는 데만 쓴다. 출처가 연결되지 않아 evidence의 paths나 excerpt에 넣을 수 없고, "
+    "이것만으로 주장·등급·판정을 정하지 않는다. 별도 재무로 적힌 기간은 연결 기간과 범위가 달라, 그 기간이 든 비교나 "
+    "여러 해 지표는 어긋날 수 있다. 업종은 잠정 분류라 사업 내용은 원본 자료로 확인한다.")
 FINANCIAL_FIELDS = {
     "revenue": "매출액", "operatingIncome": "영업이익", "netIncome": "순이익",
     "netIncomeControlling": "지배주주 순이익", "equityControlling": "지배주주 자본",
@@ -894,6 +928,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         metrics, metric_paths = common_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
         scope_note = cash_flow_scope_note(snapshot, facts)
+        context = reference_context(snapshot, cutoff)
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
@@ -906,6 +941,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
                                                      *(f"dividends의 {key}" for key in DIVIDEND_FIELDS)]),
         "## 값이 제공되지 않은 항목\n\n" + ("\n".join(missing) or "없음"),
         "## 문장 자료의 출처\n\n" + ("\n".join(f"{path}: {report}" for path, report in reports.items()) or "없음"),
+        f"## 참고 맥락(근거로 인용 불가)\n\n{REFERENCE_GUIDE}\n\n{context or '없음'}",
         "## 원본 자료\n\n" + "\n".join(f"{path} = {to_json(value)}" for path, value in facts.items()),
     ))
 
