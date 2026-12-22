@@ -385,6 +385,27 @@ def common_metrics(snapshot: dict, facts: dict) -> tuple[list[dict], dict[str, s
     return metrics, paths
 
 
+def cash_flow_scope_note(snapshot: dict, facts: dict) -> str:
+    """The limit of FCF_YIELD on consolidated statements: group cash flow over the parent's market cap.
+
+    The minority share of equity only hints at the size of the gap. It is never applied to the cash flow.
+    """
+    if (snapshot.get("basis") or {}).get("consolidation") != "CONSOLIDATED":
+        return ""
+    rows = ((snapshot.get("sections") or {}).get("coreFinancials") or {}).get("rows") or []
+    years = {row["period"]: index for index, row in enumerate(rows) if row.get("periodType") == "FY" and row.get("period")}
+    label, share = "자본 기준 비지배지분 비율(참고값)", "확인 불가"
+    if years:
+        year = max(years)  # An older year never stands in for the latest one.
+        total, own = (facts.get(f"/sections/coreFinancials/rows/{years[year]}/{key}")
+                      for key in ("totalEquity", "equityControlling"))
+        if type(total) is int and type(own) is int and total > 0:
+            label = f"{year} {label}"
+            share = f"{(Decimal(total - own) * 100 / total).quantize(Decimal('0.1'), ROUND_HALF_UP)}%"
+    return ("\n\n주의: FCF_YIELD는 연결 전체 기준이며 비지배주주 몫이 분리되지 않았다(연결 전체 현금흐름 ÷ 모회사 시가총액).\n"
+            f"{label}: {share}. 이 비율은 현금흐름 귀속 비율이 아니다. FCF_YIELD에 곱하거나 빼서 값을 고치지 않는다.")
+
+
 def won(amount) -> str:
     """An amount in 조 and 억 won, as the reports show it."""
     total = int((Decimal(str(amount)) / 10**8).quantize(Decimal(1), ROUND_HALF_UP))
@@ -872,6 +893,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         facts, missing = split_valueless_rows(facts)
         metrics, metric_paths = common_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
+        scope_note = cash_flow_scope_note(snapshot, facts)
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
@@ -879,7 +901,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         to_json({"companyId": company_id, "asOf": meta["asOf"], "priceDate": snapshot.get("priceDate"),
                  "basis": snapshot.get("basis")}),
         "## 필수조건\n\n" + to_json(conditions),
-        "## 확정 지표\n\n" + "\n".join(to_json(metric) for metric in metrics),
+        "## 확정 지표\n\n" + "\n".join(to_json(metric) for metric in metrics) + scope_note,
         "## 원본값 자동 발췌 가능 항목\n\n" + ", ".join([*FINANCIAL_FIELDS, "marketCap", "close", "screeningMetrics의 value·reason",
                                                      *(f"dividends의 {key}" for key in DIVIDEND_FIELDS)]),
         "## 값이 제공되지 않은 항목\n\n" + ("\n".join(missing) or "없음"),

@@ -1025,6 +1025,59 @@ class ReportExcerptTests(unittest.TestCase):
         self.assertIsNone(evaluation.report_name({"kind": "KRX_PRICE", "reportType": None}))
 
 
+class SmallInputContextTests(unittest.TestCase):
+    """지표의 범위와 한계가 입력에만 덧붙고 지표 출력은 그대로인지 본다(B09)."""
+
+    def run_small(self, request, draft=None):
+        with gms(draft or small_draft(), draft or small_draft()) as model:
+            result = evaluation.evaluate("small", request)
+        self.assertEqual(len({sent["input"].split("## 확정 지표")[1].split("## 원본 자료")[0] for sent in model.sent}), 1)
+        return result, model.sent[0]["input"]
+
+    def equity_request(self, consolidation="CONSOLIDATED", **equity):
+        request = small_request()
+        body = request["snapshot"]
+        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": consolidation}
+        body["sections"]["coreFinancials"]["rows"][0].update(equity)
+        return request
+
+    def note(self, request):
+        result, given = self.run_small(request)
+        plain = self.equity_request()
+        del plain["snapshot"]["basis"]
+        self.assertEqual(result["metrics"], self.run_small(plain)[0]["metrics"])
+        return given.split("## 확정 지표\n\n")[1].split("\n\n## 원본값 자동 발췌")[0]
+
+    def test_consolidated_cash_flow_yield_carries_the_minority_share_of_equity(self):
+        note = self.note(self.equity_request(totalEquity=5286114065986, equityControlling=3015191834807))
+        self.assertIn("FCF_YIELD는 연결 전체 기준이며 비지배주주 몫이 분리되지 않았다", note)
+        self.assertIn("FY2025 자본 기준 비지배지분 비율(참고값): 43.0%", note)
+        self.assertIn("현금흐름 귀속 비율이 아니다", note)
+
+    def test_no_minority_interest_is_a_known_zero(self):
+        self.assertIn("(참고값): 0.0%", self.note(self.equity_request(totalEquity=2000, equityControlling=2000)))
+
+    def test_an_unusable_minority_share_is_not_guessed(self):
+        late = self.equity_request(totalEquity=2000, equityControlling=1000)
+        late["snapshot"]["fieldSources"]["/sections/coreFinancials/rows/0/equityControlling"] = ["S8"]
+        older = self.equity_request(totalEquity=2000)
+        older["snapshot"]["sections"]["coreFinancials"]["rows"].append(
+            {"period": "FY2024", "periodType": "FY", "totalEquity": 2000, "equityControlling": 1000})
+        older["snapshot"]["fieldSources"]["/sections/coreFinancials/rows/1"] = ["S1"]
+        no_rows = self.equity_request()
+        no_rows["snapshot"]["sections"]["coreFinancials"]["rows"][0].update(period="2026Q3", periodType="CUMULATIVE")
+        for name, request in (("missing", self.equity_request(totalEquity=2000)), ("late", late), ("older year", older),
+                              ("no annual row", no_rows), ("impaired", self.equity_request(totalEquity=-5, equityControlling=-9))):
+            with self.subTest(case=name):
+                note = self.note(request)
+                self.assertIn("자본 기준 비지배지분 비율(참고값): 확인 불가", note)
+                self.assertNotIn("%", note.split("참고값")[1])
+
+    def test_separate_statements_have_no_minority_note(self):
+        note = self.note(self.equity_request("SEPARATE", totalEquity=2000, equityControlling=1000))
+        self.assertNotIn("비지배", note)
+
+
 class EngineTests(unittest.TestCase):
     def test_fake_engine_stays_the_default(self):
         with patch.dict(os.environ, {"GMS_KEY": KEY}), gms() as model:
