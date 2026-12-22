@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluation  # noqa: E402
 import main  # noqa: E402
 from jobs import JobFailure, JobRunner  # noqa: E402
+from main import SmallRequest  # noqa: E402
 
 KEY = "test-key-never-logged"
 META = {"contractVersion": 2, "batchId": "2026-W51", "asOf": "2026-12-19T09:00:00+09:00",
@@ -1122,6 +1123,30 @@ class SmallInputContextTests(unittest.TestCase):
                         {"period": {"from": "12월 12일", "to": "12월 18일"}}):
             with self.subTest(outlook=outlook):
                 self.assertTrue(self.context(self.context_request(**outlook))[0].endswith("\n없음"))
+
+    def test_the_company_type_is_given_in_korean_and_nothing_else_of_the_screening(self):
+        for code, name in {"GENERAL": "일반", "CYCLICAL": "사이클", "BANK_INSURANCE": "은행·보험",
+                           "CAPITAL_MARKETS": "증권·자본시장", "HOLDING": "지주"}.items():
+            with self.subTest(code=code):
+                request = small_request()
+                request["screeningContext"] = {"companyType": code, "flags": ["TURNAROUND"], "rank": 1, "score": 0.987}
+                context, given = self.context(request)
+                self.assertIn(f"\n- 기업 유형(사전 선별의 분류): {name}", context)
+                for hidden in (code, "TURNAROUND", "0.987", "screeningContext", "flags"):
+                    self.assertNotIn(hidden, given)
+
+    def test_a_request_without_a_known_company_type_reads_as_before(self):
+        plain = self.run_small(small_request())[1]
+        self.assertNotIn("기업 유형(", plain)
+        for screening in (None, {}, {"companyType": None}, {"companyType": "FINANCIAL"}, {"companyType": ["HOLDING"]}, "HOLDING"):
+            with self.subTest(screening=screening):
+                self.assertEqual(self.run_small({**small_request(), "screeningContext": screening})[1], plain)
+
+    def test_the_api_keeps_the_company_type_for_the_worker(self):
+        for request in (small_request(), {**small_request(), "screeningContext": {"companyType": "HOLDING"}}):
+            with self.subTest(given="screeningContext" in request), patch.object(main, "submit") as submit:
+                main.small_evaluations(SmallRequest.model_validate(request))
+                self.assertEqual(submit.call_args.args, ("small", request["evaluationId"], request))
 
     def test_reference_context_cannot_be_cited(self):
         request = self.context_request([self.FALLBACK], sector="반도체", period={"from": "2026-12-12", "to": "2026-12-18"})

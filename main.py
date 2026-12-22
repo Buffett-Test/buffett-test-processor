@@ -78,6 +78,7 @@ class SmallRequest(BaseModel):
     snapshotId: str
     snapshot: dict
     conditions: list = []
+    screeningContext: dict | None = None  # {"companyType": ...}. Missing means the type is unknown.
 
 
 class LargeRequest(BaseModel):
@@ -319,7 +320,9 @@ def submit(kind: str, request_id: str, payload: dict, *, error: dict | None = No
 
 @app.post("/v1/small-evaluations", status_code=202)
 def small_evaluations(req: SmallRequest):
-    return submit("small", req.evaluationId, req.model_dump(mode="json"))
+    # A request without the optional field is stored as it came.
+    unset = {"screeningContext"} if req.screeningContext is None else None
+    return submit("small", req.evaluationId, req.model_dump(mode="json", exclude=unset))
 
 
 @app.post("/v1/batch-selections", status_code=202)
