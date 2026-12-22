@@ -53,6 +53,7 @@ METRIC_EVIDENCE = {name: f"E{number:02d}" for number, name in enumerate(METRIC_U
 AVAILABILITY_METHODS = ("SOURCE_RECORD", "ARCHIVED_RESPONSE")
 COMPARABILITY = ("COMPARABLE", "DATA_INSUFFICIENT", "JUDGMENT_DEFERRED", "MINIMUM_CONDITION_FAILED")
 CONDITION_FIELDS = ("conditionId", "target", "criterion", "requiredEvidence")
+UNCONFIRMED_BOUNDARY = "선정 경계 확인 불가"
 COMPARABLE_PRICE_GRADES = ("ATTRACTIVE", "MIXED", "UNATTRACTIVE")
 # Distinguish investor instructions from disclosures about transactions and governance.
 ADVICE = re.compile(
@@ -1402,7 +1403,7 @@ def large_suggestions(document: dict, evidence: dict[str, set[str]], metrics: di
             or not companies <= selected | rejected or citations(boundary)
             or any(item not in evidence.get(company, ()) for company, item in refs)):
         suggestions.append("boundary에 선정·미선정 기업 양쪽의 유효한 인용과 판단을 가른 차이가 필요하다.")
-        document["boundary"] = "선정 경계 확인 불가"
+        document["boundary"] = UNCONFIRMED_BOUNDARY
     return suggestions
 
 
@@ -1491,6 +1492,9 @@ def evaluate_large(payload: dict, conversation: Conversation) -> dict:
     if problems:
         raise JobFailure("OUTPUT_INVALID" if document is None else "VERIFICATION_FAILED", " ".join(problems)[:500])
 
+    if document["boundary"] == UNCONFIRMED_BOUNDARY:
+        # The job still completes, so log it apart to count such selections.
+        LOGGER.warning("large %s boundary=UNCONFIRMED", payload["selectionId"])
     entries = {entry["companyId"]: entry for entry in comparable}
     verdicts = []
     for item in document["verdicts"]:

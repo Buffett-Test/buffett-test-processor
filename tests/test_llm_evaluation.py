@@ -757,6 +757,48 @@ class LargeEvaluationTests(unittest.TestCase):
         self.assertEqual(result["candidates"][0]["companyId"], "005930")
         self.assertEqual(result["boundary"], "선정 경계 확인 불가")
 
+    def test_an_unconfirmed_boundary_is_logged_once_for_counting(self):
+        """선정 경계 확인 불가는 완료로 끝나므로 내부 로그로 따로 센다(B10-08)."""
+        request = large_request("005930", "000660")
+        good = large_draft(["005930"], ["000660"])
+        bad = {**good, "boundary": "부담이 다르다. [005930/E01]"}
+        for replies, count in (((good,), 0), ((bad, good), 0), ((bad, bad), 1)):
+            with self.subTest(count=count, calls=len(replies)), gms(*replies), \
+                    self.assertLogs("uvicorn.error.evaluation", "INFO") as logs:
+                evaluation.evaluate("large", request)
+            warnings = [line for line in logs.output if "boundary=UNCONFIRMED" in line]
+            self.assertEqual(len(warnings), count)
+            self.assertFalse(any("부담이 다르다" in line for line in logs.output))
+
+    def test_citations_without_a_stated_difference_are_not_a_boundary(self):
+        request = large_request("005930", "000660")
+        good = large_draft(["005930"], ["000660"])
+        with gms({**good, "boundary": "[005930/E01] [000660/E01]"}, good) as calls:
+            self.assertEqual(evaluation.evaluate("large", request)["boundary"], good["boundary"])
+        self.assertIn("판단을 가른 차이", calls.sent[1]["input"])
+
+    def test_a_tie_across_the_limit_leaves_the_seats_empty(self):
+        companies = ["005930", "000660", "035420", "051910", "005380"]
+        request = large_request(*companies)
+        for selected in (companies[:1], companies[:2], []):
+            with self.subTest(selected=selected), gms(large_draft(selected, companies[len(selected):])) as calls:
+                result = evaluation.evaluate("large", request)
+            self.assertEqual([item["companyId"] for item in result["candidates"]], selected)
+            self.assertEqual(result["counts"]["compared"], len(companies))
+            self.assertEqual(result["completion"], "FULL")
+            self.assertEqual(len(calls.sent), 1)
+
+    def test_an_unattractive_exception_keeps_its_grade_and_selection(self):
+        request = large_request("005930", "000660")
+        request["entries"][0]["evaluation"]["valuation"]["priceAttractiveness"] = "UNATTRACTIVE"
+        draft = large_draft(["005930"], ["000660"])
+        with gms(draft) as calls:
+            result = evaluation.evaluate("large", request)
+        self.assertIn("UNATTRACTIVE", calls.sent[0]["input"])
+        self.assertEqual([item["companyId"] for item in result["candidates"]], ["005930"])
+        self.assertEqual(result["candidates"][0]["selectionReason"], draft["candidates"][0]["selectionReason"])
+        self.assertTrue(result["publishable"])
+
     def test_ambiguous_large_text_is_advisory(self):
         request = large_request("005930")
         draft = large_draft(["005930"])
