@@ -1252,6 +1252,31 @@ class SmallInputContextTests(unittest.TestCase):
             evaluation.evaluate("small", self.recent_request())
         self.assertIn("최근 4분기 PER", model.sent[2]["input"].split("# 검증 실패 사유")[1])
 
+    def test_a_recent_basis_carries_to_the_metrics_listed_after_it(self):
+        """B10-05에서 175330이 맞는 최근 4분기 ROE를 쓰고도 연간 확정값과 달라 실패한 문장 모양이다."""
+        for text in ("최근 4분기 기준 PER은 9.18배, ROE는 11.94%로 크게 다르지 않다.", "TTM PER 9.18배·ROE 11.94%",
+                     "TTM PER은 9.18배이고 ROE는 11.94%다.", "TTM PER은 9.18배[E11], ROE는 11.94%다.",
+                     "최근 4분기 기준 PER 9.18배, PBR 1.10배, ROE 11.94%"):
+            with self.subTest(text=text):
+                self.assertEqual(self.notes(text), "")
+
+    def test_only_the_provided_recent_value_is_accepted_in_a_list(self):
+        for text in ("최근 4분기 기준 PER은 9.18배, ROE는 15%다.", "ROE는 11.94%다.", "PER은 10.16배, ROE는 11.94%다.",
+                     "최근 4분기 PER은 9.18배, 연간 ROE는 11.94%다.", "최근 4분기 PER은 9.18배다. ROE는 11.94%다."):
+            with self.subTest(text=text):
+                self.assertIn("ROE", self.notes(text))
+                self.assertIn("확정값 11.33%", self.notes(text))
+        missing = self.recent_request()
+        missing["snapshot"]["sections"]["valuation"]["screeningMetrics"][2].update(value=None, reason="결측")
+        self.assertIn("확정값 11.33%", self.notes("최근 4분기 기준 PER은 9.18배, ROE는 11.94%다.", missing))
+
+    def test_large_only_asks_about_a_listed_recent_figure_it_cannot_compare(self):
+        metrics = [{"name": "ROE", "value": 11.33, "unit": "%", "period": "FY2025", "evidenceIds": ["E03"]}]
+        listed, plain = "최근 4분기 기준 PER은 9.18배, ROE는 11.94%다.", "ROE는 11.94%다."
+        self.assertEqual(evaluation.metric_problems("192080.priceBasis", listed, metrics), [])
+        self.assertEqual(len(evaluation.metric_suggestions({"192080.priceBasis": listed}, metrics)), 1)
+        self.assertEqual(len(evaluation.metric_problems("192080.priceBasis", plain, metrics)), 1)
+
     def test_estimates_assumptions_past_and_peer_figures_are_not_compared(self):
         for text in ("이익이 30% 줄면 TTM PER은 13.1배가 된다.", "추정 TTM PER은 8배다.", "TTM 추정 PER은 8배다.", "과거 TTM PER은 15배였다.",
                      "전년 TTM ROE 8%에서 올랐다.", "2024년 말 TTM PER은 15배였다.", "2026Q2 기준 최근 4분기 PER은 12배였다.",
