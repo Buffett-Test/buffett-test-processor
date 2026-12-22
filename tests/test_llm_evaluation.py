@@ -1362,6 +1362,68 @@ class AnnualHistoryTests(unittest.TestCase):
         self.assertEqual(["annualHistory" in text for text in offered], [True, False])
 
 
+class CitedAmountTests(unittest.TestCase):
+    """본문 금액이 바로 뒤에 인용한 근거에 있는지 본다(B10-09). 금액은 가상이다."""
+
+    ROW = "/sections/coreFinancials/rows/0"
+
+    def request(self):
+        request = small_request()
+        body = request["snapshot"]
+        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": "CONSOLIDATED"}
+        body["sections"]["coreFinancials"]["rows"][0].update(revenue=1234500000000, operatingIncome=216700000000, cfo=48000000000)
+        body["sections"]["businessOverview"]["summary"] = "(단위: 백만원) 벌크 | 239,744 | 반도체와 완제품을 판매한다. 투자액은 약 4,600억원이다."
+        return request
+
+    def draft(self, text, field="businessAndEarnings"):
+        draft = small_draft()
+        draft["thesis"][field] = text
+        draft["thesis"]["financesAndCashFlow"] = "현금을 번다. [E13]"
+        draft["evidence"][0].update(paths=[f"{self.ROW}/revenue"], excerpt="원본값")
+        draft["evidence"].append({"id": "E13", "paths": [f"{self.ROW}/operatingIncome"], "periodUnit": "", "excerpt": "원본값"})
+        return draft
+
+    def notes(self, text):
+        """초안을 검사한 뒤 두 번째 호출에 붙은 수정 요청."""
+        fixed = self.draft("두 사업이 매출을 낸다. [E11] [E12]")
+        with gms(self.draft(text), fixed) as model:
+            evaluation.evaluate("small", self.request())
+        return model.sent[1]["input"].partition("# 검증 실패 사유")[2]
+
+    def test_an_amount_missing_from_the_cited_evidence_is_sent_back(self):
+        for text, amount, hint in (
+                ("영업이익은 2,167억원이다. [E11] [E12]", "2,167억원", "[E13]"),
+                ("매출은 늘었다. [E11] 매출액은 1조 2,345억원이다. [E12]", "1조 2,345억원", "[E11]"),
+                ("영업현금흐름은 약 480억원이다. [E11] [E12]", "480억원", f"{self.ROW}/cfo")):
+            with self.subTest(text):
+                notes = self.notes(text)
+                self.assertIn(f"thesis.businessAndEarnings의 {amount}", notes)
+                self.assertIn(hint, notes)
+
+    def test_supported_and_calculated_amounts_are_left_alone(self):
+        for text in ("매출액은 1조 2,345억원이다. [E11] [E12]", "매출액 1조 2,345억원, 영업이익 2,167억원이다. [E11] [E13] [E12]",
+                     "벌크는 2,397억원이다. [E12]", "투자액은 4,600억원이다. [E12]", "매출액은 약 1.2조원이다. [E12]",
+                     "원가는 1조 178억원이다. [E11] [E12]",  # 원본 어디에도 없는 값은 계산값일 수 있다
+                     "매출에서 원가를 빼면 2,167억원이다. [E11] [E12]", "인용이 없는 480억원이다.\n다음 문단이다. [E11] [E12]"):
+            with self.subTest(text):
+                self.assertNotIn("바로 뒤에 인용한 근거에 없다", self.notes(text))
+
+    def test_inputs_of_a_common_metric_count_as_cited(self):
+        request, draft = self.request(), self.draft("두 사업이 매출을 낸다. [E11] [E12]")
+        request["snapshot"]["sections"]["valuation"].update(marketCap=2675161500000)
+        request["snapshot"]["sections"]["coreFinancials"]["rows"][0].update(netIncomeControlling=216700000000)
+        draft["valuation"]["priceRationale"] = "순이익 2,167억원 기준이다. [E01]"
+        with gms(draft, draft) as model:
+            evaluation.evaluate("small", request)
+        self.assertNotIn("바로 뒤에 인용한 근거에 없다", model.sent[1]["input"])
+
+    def test_it_asks_for_one_repair_and_never_fails_the_company(self):
+        wrong = self.draft("영업이익은 2,167억원이다. [E11] [E12]")
+        with gms(wrong, wrong, wrong) as model:
+            result = evaluation.evaluate("small", self.request())
+        self.assertEqual((len(model.sent), result["comparability"]["status"]), (3, "COMPARABLE"))
+
+
 class EngineTests(unittest.TestCase):
     def test_fake_engine_stays_the_default(self):
         with patch.dict(os.environ, {"GMS_KEY": KEY}), gms() as model:
