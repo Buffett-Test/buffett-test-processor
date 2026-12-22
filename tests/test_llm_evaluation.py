@@ -1069,10 +1069,10 @@ class SmallInputContextTests(unittest.TestCase):
         self.assertEqual(len({sent["input"].split("## 확정 지표")[1].split("## 원본 자료")[0] for sent in model.sent}), 1)
         return result, model.sent[0]["input"]
 
-    def equity_request(self, consolidation="CONSOLIDATED", **equity):
+    def equity_request(self, basis="CONSOLIDATED", **equity):
         request = small_request()
         body = request["snapshot"]
-        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": consolidation}
+        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": basis}
         body["sections"]["coreFinancials"]["rows"][0].update(equity)
         return request
 
@@ -1111,6 +1111,12 @@ class SmallInputContextTests(unittest.TestCase):
     def test_separate_statements_have_no_minority_note(self):
         note = self.note(self.equity_request("SEPARATE", totalEquity=2000, equityControlling=1000))
         self.assertNotIn("비지배", note)
+    def test_a_latest_year_from_separate_statements_has_no_minority_note(self):
+        for consolidation, noted in (("SEPARATE", False), ("CONSOLIDATED", True), (None, True)):
+            with self.subTest(consolidation):
+                request = self.equity_request(totalEquity=2000, equityControlling=1000, consolidation=consolidation)
+                self.assertEqual("비지배" in self.note(request), noted)
+
     def context_request(self, issues=None, **outlook):
         request = small_request()
         if issues is not None:
@@ -1263,6 +1269,97 @@ class SmallInputContextTests(unittest.TestCase):
         for name, request in (("missing", missing), ("late", late), ("old", old)):
             with self.subTest(case=name):
                 self.assertEqual(self.notes("TTM PER은 8.1배다.", request), "")
+
+
+class AnnualHistoryTests(unittest.TestCase):
+    """5년 연간 실적(valuation.annualHistory, 결정 기록 55절)을 원본 자료로 인용할 수 있는지 본다(B09-02의 6)). 금액은 가상이다."""
+
+    ROW = "/sections/valuation/annualHistory"
+
+    def request(self, **changes):
+        request = small_request()
+        body = request["snapshot"]
+        body["basis"] = {"currency": "KRW", "amountUnit": "WON", "consolidation": "CONSOLIDATED"}
+        years = [{"period": f"FY{2025 - index}", "periodType": "FY", "consolidation": "SEPARATE" if index > 2 else "CONSOLIDATED",
+                  "revenue": 300000000000 - index * 10**10, "operatingIncome": 27000000000, "netIncome": 20000000000,
+                  "netIncomeControlling": None if index > 2 else 19000000000, "totalEquity": 200000000000,
+                  "equityControlling": None if index > 2 else 180000000000, "cfo": -1250000000, "capex": 9000000000,
+                  "missing": []} for index in range(5)]
+        years[1].update(netIncomeControlling=None, missing=[{"field": "netIncomeControlling", "reasonCode": "ATTRIBUTION_MISSING"}])
+        body["sections"]["valuation"]["annualHistory"] = years
+        body["fieldSources"] |= {f"{self.ROW}/{index}": ["S3" if index > 2 else "S1"] for index in range(5)}
+        body["sources"].append(source("S3", "2024-05-16T00:00:00+09:00", reportType="FY", periodEnd="2023-12-31"))
+        body.update(changes)
+        return request
+
+    def evidence(self, *paths, request=None):
+        draft = small_draft()
+        draft["evidence"][0].update(paths=list(paths), excerpt="원본값")
+        with gms(draft, draft) as model:
+            result = evaluation.evaluate("small", request or self.request())
+        self.assertEqual(model.replies, [])
+        return next(item for item in result["evidence"] if item["id"] == "E11"), model.sent[0]["input"]
+
+    def test_yearly_figures_are_written_from_the_source(self):
+        for paths, shown, unit in (
+                (["0/revenue"], "FY2025 매출액 3,000억원", "FY2025 · 원 · 연결"),
+                (["0/operatingIncome", "2/operatingIncome"], "FY2025 영업이익 270억원 · FY2023 영업이익 270억원", "FY2025, FY2023 · 원 · 연결"),
+                (["2/netIncomeControlling", "2/equityControlling"], "FY2023 지배주주 순이익 190억원 · FY2023 지배주주 자본 1,800억원", "FY2023 · 원 · 연결"),
+                (["4/cfo", "4/capex"], "FY2021 영업현금흐름 -13억원 · FY2021 유형·무형자산 취득 90억원", "FY2021 · 원 · 별도")):
+            with self.subTest(shown):
+                item, _ = self.evidence(*(f"{self.ROW}/{path}" for path in paths))
+                self.assertEqual((item["excerpt"], item["periodUnit"]), (shown, unit))
+
+    def test_each_year_is_linked_to_the_report_it_was_read_from(self):
+        path = f"{self.ROW}/3/revenue"
+        item, _ = self.evidence(path)
+        self.assertEqual(item["references"], [{"sourceId": "S3", "path": path}])
+        self.assertIn("사업보고서(2023-12-31 기준)", item["source"])
+
+    def test_descriptions_may_be_cited_along_but_not_alone(self):
+        labels = [f"{self.ROW}/1/{key}" for key in ("period", "consolidation", "missing/0/field", "missing/0/reasonCode")]
+        item, _ = self.evidence(f"{self.ROW}/1/netIncome", *labels)
+        self.assertEqual(item["excerpt"], "FY2024 순이익 200억원")
+        draft = small_draft()
+        draft["evidence"][0].update(paths=labels, excerpt="순이익 귀속 없음")
+        with gms(draft, draft, draft), self.assertRaises(JobFailure) as caught:
+            evaluation.evaluate("small", self.request())
+        self.assertEqual(caught.exception.code, "VERIFICATION_FAILED")
+
+    def test_separate_years_are_marked_when_mixed_with_consolidated_ones(self):
+        item, _ = self.evidence(*(f"{self.ROW}/{index}/revenue" for index in (2, 3)))
+        self.assertEqual(item["excerpt"], "FY2023 매출액 2,800억원 · FY2022 매출액 2,700억원(별도)")
+        self.assertEqual(item["periodUnit"], "FY2023, FY2022 · 원 · 연결, 별도")
+
+    def test_the_same_figure_from_both_sections_is_written_once(self):
+        request = self.request()
+        request["snapshot"]["sections"]["coreFinancials"]["rows"][0]["revenue"] = 300000000000
+        self.assertEqual(self.evidence(REVENUE, f"{self.ROW}/0/revenue", request=request)[0]["excerpt"], "FY2025 매출액 3,000억원")
+
+    def test_the_rows_say_which_years_are_separate_instead_of_the_report_date(self):
+        issues = [SmallInputContextTests.FALLBACK, {**SmallInputContextTests.FALLBACK, "data": "fnlttSinglAcntAll 2026.09"}]
+        _, given = self.evidence(REVENUE, request=self.request(issues=issues))
+        context = given.split("## 참고 맥락")[1].split("## 원본 자료")[0]
+        self.assertIn("- FY2021 자료는 별도 재무\n- FY2022 자료는 별도 재무\n- 2026년 9월 자료는 별도 재무", context)
+        self.assertNotIn("2023년 12월", context)
+
+    def test_rows_that_cannot_be_cited_say_nothing_about_the_years(self):
+        request = self.request(issues=[SmallInputContextTests.FALLBACK])
+        request["snapshot"]["fieldSources"] |= {f"{self.ROW}/{index}": ["S8"] for index in range(5)}
+        _, given = self.evidence(REVENUE, request=request)
+        self.assertNotIn("annualHistory", given)
+        self.assertNotIn("FY2021", given)
+        self.assertIn("- 2023년 12월 자료는 별도 재무", given)
+
+    def test_a_company_on_separate_statements_is_not_listed_year_by_year(self):
+        request = self.request()
+        request["snapshot"]["basis"]["consolidation"] = "SEPARATE"
+        self.assertNotIn("자료는 별도 재무", self.evidence(REVENUE, request=request)[1])
+
+    def test_only_snapshots_with_the_history_offer_it_for_automatic_excerpts(self):
+        offered = [given.split("## 원본값 자동 발췌 가능 항목")[1].split("\n\n## ")[0]
+                   for given in (self.evidence(REVENUE)[1], self.evidence(REVENUE, request=small_request())[1])]
+        self.assertEqual(["annualHistory" in text for text in offered], [True, False])
 
 
 class EngineTests(unittest.TestCase):
