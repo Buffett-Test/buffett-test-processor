@@ -367,7 +367,7 @@ def calendar_date(value) -> date | None:
         return None
 
 
-def reference_context(snapshot: dict, cutoff: datetime, screening=None) -> str:
+def reference_context(snapshot: dict, facts: dict, cutoff: datetime, screening=None) -> str:
     """What helps to read the material but has no source to cite: separate statements, the company type, the sector and
     its search period.
 
@@ -380,7 +380,15 @@ def reference_context(snapshot: dict, cutoff: datetime, screening=None) -> str:
         if isinstance(issue, dict) and issue.get("code") == "SEPARATE_FALLBACK":
             if match := re.fullmatch(r"fnlttSinglAcntAll (\d{4})\.(0[1-9]|1[0-2])", str(issue.get("data"))):
                 separate.add((int(match[1]), int(match[2])))
-    lines = [f"- {year}년 {month}월 자료는 별도 재무" for year, month in sorted(separate)]
+    lines = []
+    history = {facts.get(path.removesuffix("consolidation") + "period"): value for path, value in facts.items()
+               if re.fullmatch(r"/sections/valuation/annualHistory/\d+/consolidation", path)}
+    if history:
+        # An annual report also fills the years before it, so its date does not tell which years are separate. The rows do.
+        separate = {(year, month) for year, month in separate if month != 12}
+        if (snapshot.get("basis") or {}).get("consolidation") == "CONSOLIDATED":
+            lines = [f"- {period} 자료는 별도 재무" for period in sorted(filter(None, history)) if history[period] == "SEPARATE"]
+    lines += [f"- {year}년 {month}월 자료는 별도 재무" for year, month in sorted(separate)]
     company_type = screening.get("companyType") if isinstance(screening, dict) else None
     if isinstance(company_type, str) and company_type in COMPANY_TYPES:
         lines.append(f"- 기업 유형(사전 선별의 분류): {COMPANY_TYPES[company_type]}")
@@ -715,7 +723,7 @@ POINT_METRICS = ("DEBT_RATIO_CHANGE", "OPERATING_MARGIN_RANGE_5Y", "ROE_RANGE_5Y
 DIVIDEND_FIELDS = {"perShare": ("주당 배당금", "원"), "total": ("배당금 총액", "KRW"),
                    "yield": ("공시 배당수익률", "RATIO"), "payoutRatio": ("배당성향", "RATIO")}
 LABEL_KEYS = ("/period", "/periodType", "/scope", "/unit", "/name", "/formula",
-              "/attribution", "/consolidation", "/yearsUsed", "/excludedYears", "/reasonCode")
+              "/attribution", "/consolidation", "/yearsUsed", "/excludedYears", "/reasonCode", "/field")
 RAW_WON = re.compile(r"(?<![\d,.])-?\d[\d,]{8,}원")
 
 
@@ -754,7 +762,7 @@ def known_figure(path: str, facts: dict, snapshot: dict) -> tuple[str, str, str,
     period, period_type = facts.get(row + "/period"), facts.get(row + "/periodType")
     if not period:
         return None
-    if re.fullmatch(r"/sections/coreFinancials/rows/\d+", row):
+    if re.fullmatch(r"/sections/(?:coreFinancials/rows|valuation/annualHistory)/\d+", row):
         kind = {"CUMULATIVE": " 누계", "QUARTER": " 단일 분기", "FY": ""}.get(period_type)
         if key not in FINANCIAL_FIELDS or kind is None or not in_won or type(value) is not int:
             return None
@@ -796,6 +804,10 @@ def known_excerpt(paths: list[str], facts: dict, snapshot: dict) -> tuple[str, s
     figures = [known_figure(path, facts, snapshot) for path in dict.fromkeys(paths) if not path.endswith(LABEL_KEYS)]
     if not figures or None in figures:
         return None
+    figures = list(dict.fromkeys(figures))  # The latest years are in coreFinancials and in annualHistory.
+    if len({scope.startswith("별도") for *_, scope in figures if scope}) > 1:  # Say which of the figures it is.
+        figures = [(period, f"{text}(별도)" if scope.startswith("별도") else text, unit, scope)
+                   for period, text, unit, scope in figures]
     periods, texts, units, scopes = zip(*figures)
     return (" · ".join(f"{period} {text}" for period, text in zip(periods, texts)),
             " · ".join(", ".join(dict.fromkeys(filter(None, part))) for part in (periods, units, scopes) if any(part)))
@@ -1013,7 +1025,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         recent = recent_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
         scope_note = cash_flow_scope_note(snapshot, facts)
-        context = reference_context(snapshot, cutoff, payload.get("screeningContext"))
+        context = reference_context(snapshot, facts, cutoff, payload.get("screeningContext"))
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
     conditions = applicable_conditions(payload.get("conditions") or [], company_id)
@@ -1023,7 +1035,9 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         "## 필수조건\n\n" + to_json(conditions),
         "## 확정 지표\n\n" + "\n".join(to_json(metric) for metric in metrics) + scope_note,
         "## 원본값 자동 발췌 가능 항목\n\n" + ", ".join([*FINANCIAL_FIELDS, "marketCap", "close", "screeningMetrics의 value·reason",
-                                                     *(f"dividends의 {key}" for key in DIVIDEND_FIELDS)]),
+                                                     *(f"dividends의 {key}" for key in DIVIDEND_FIELDS),
+                                                     *["annualHistory(연도별 실적)의 재무 금액"] * any(
+                                                         path.startswith("/sections/valuation/annualHistory/") for path in facts)]),
         "## 값이 제공되지 않은 항목\n\n" + ("\n".join(missing) or "없음"),
         "## 문장 자료의 출처\n\n" + ("\n".join(f"{path}: {report}" for path, report in reports.items()) or "없음"),
         f"## 참고 맥락(근거로 인용 불가)\n\n{REFERENCE_GUIDE}\n\n{context or '없음'}",
