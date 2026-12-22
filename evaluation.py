@@ -521,6 +521,17 @@ METRIC_CLAIM = re.compile(
     r"(?:약\s*)?([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(배|%)?"
 )
 
+# A figure of the latest four quarters (or quarter end, for PBR) says so right before its name, right before its number
+# or in parentheses after it. Anything looser may qualify another word, such as the income that moved an annual PER.
+RECENT_LABELS = {"PER": "최근 4분기 PER", "PBR": "최근 분기 말 PBR", "ROE": "최근 4분기 ROE"}
+RECENT_BASIS = (r"(?:TTM|최근\s*(?:4|네)\s*개?\s*분기|최근\s*분기(?:\s*말)?)"
+                r"(?:\s*(?:\([^()]*\)|순이익|이익|실적|기준|현재|누적|합산|계산한|산출한|으로|로|의|은|는))*\s*")
+RECENT_BEFORE = re.compile(RECENT_BASIS + "$")
+RECENT_AFTER = re.compile(r"\s*\((?:[^()배%]*[,·\s])?" + RECENT_BASIS + r"\)")
+RECENT_FIGURE = re.compile(RECENT_BASIS + r"\)?\s*(?:은|는|이|가)?\s*(?:약\s*)?([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(배|%)"
+                           r"(?!\s*(?:증가|감소|상승|하락|개선|성장|늘|줄))")
+METRIC_WORD = re.compile(r"(?<![A-Za-z_])(?:PER|PBR|ROE|ROIC|FCF)|[가-힣]+[률율]")
+
 
 def has_body(text: str) -> bool:
     return any(char.isalpha() for char in TAG.sub("", text))
@@ -538,12 +549,22 @@ def wording_suggestions(fields: dict[str, str | None]) -> list[str]:
             and not ADVICE.search(text) and not INTERNAL.search(text)]
 
 
-def other_metric_context(text: str, match: re.Match, period: str | None) -> bool:
-    """Scope qualifiers to this figure so a prior-year comparison or a scenario cannot mask a current claim."""
+def other_metric_context(text: str, match: re.Match, period: str | None, recent: bool = False) -> bool:
+    """Scope qualifiers to this figure so a prior-year comparison or a scenario cannot mask a current claim.
+
+    ``recent`` is for a figure already known to be of the latest quarters: only what follows the previous figure
+    qualifies it, and a quarter outside its period makes it a past one.
+    """
     sentence = re.split(r"[.!?](?!\d)|현재|올해|이번|확정", text[:match.start()])[-1]
     before = re.split(r"[,;]|보다|대비", sentence)[-1][-24:]
     after = re.split(r"[.!?,;]|이며|이고|지만|\[|PER|PBR|ROE|FCF", text[match.end():], maxsplit=1)[0][:30]
-    if re.search(r"TTM|추정|가정|분기|과거|평균|정상화|예상|동종|업종|경쟁|타사|전년|작년|지난해|전기(?:\s|말)|\d년 전|향후|내년", before):
+    if recent:
+        before = re.split(r"\d\s*[배%]", before)[-1]
+        if any(quarter not in (period or "") for quarter in re.findall(r"\d{4}Q\d", before + match[0] + after)):
+            return True
+    elif re.search(r"TTM|분기", before):
+        return True
+    if re.search(r"추정|가정|과거|평균|정상화|예상|동종|업종|경쟁|타사|전년|작년|지난해|전기(?:\s|말)|\d년 전|향후|내년", before):
         return True
     years = re.findall(r"FY(\d{4})|(\d{4})년", before)
     if years and period and "".join(years[-1]) not in period:
@@ -551,6 +572,58 @@ def other_metric_context(text: str, match: re.Match, period: str | None) -> bool
     scenario = r"(?<![반측화표국전방])면(?=[\s,]|$)|경우|가정|전제|더라도|[할될질] 때|(?:감소|증가|하락|상승|둔화|악화|초과|미달|지속)\s*시(?:에|\s|$)"
     return bool(re.search(scenario, sentence)
                 or re.search(scenario + r"|시에는|철회 조건|는지|여부|적이? 있|목표|^\s*보다|^\s*(?:이상\s*)?(?:높|낮)은", after))
+
+
+def agrees(value: Decimal, expected: Decimal, rest: str) -> bool:
+    """Whether a written figure, or the limit it is when ``rest`` goes on with 이하 and the like, fits the exact value."""
+    comparison = re.match(r"\s*(미만|이하|이상|초과)", rest)
+    if comparison:
+        return {"미만": expected < value, "이하": expected <= value,
+                "이상": expected >= value, "초과": expected > value}[comparison[1]]
+    return abs(value - expected) <= Decimal("0.5").scaleb(value.as_tuple().exponent)
+
+
+def is_recent(text: str, match: re.Match) -> bool:
+    """Whether a ``METRIC_CLAIM`` is written as a figure of the latest quarters instead of the fixed annual one."""
+    basis = RECENT_BEFORE.search(text[:match.start()]) or RECENT_AFTER.match(text[match.end():])
+    # A single quarter's income is not the four-quarter basis of PER and ROE.
+    return bool(basis) and match[1] in RECENT_LABELS and (
+        match[1] == "PBR" or bool(re.search(r"TTM|최근\s*(?:4|네)", basis[0])))
+
+
+def recent_metrics(snapshot: dict, facts: dict) -> dict[str, dict]:
+    """The provided PER and ROE of the latest four quarters and PBR of the latest quarter end, as far as citable."""
+    rows = ((snapshot.get("sections") or {}).get("valuation") or {}).get("screeningMetrics") or []
+    found = {}
+    for index, row in enumerate(rows):
+        name = row.get("name")
+        path = f"/sections/valuation/screeningMetrics/{index}/value"
+        if (name in RECENT_LABELS and name not in found and isinstance(facts.get(path), (int, float))
+                and row.get("periodType") == ("QUARTER" if name == "PBR" else "TTM") and row.get("unit") == METRIC_UNITS[name][0]):
+            shown = Decimal(str(facts[path])) * (100 if row["unit"] == "RATIO" else 1)
+            found[name] = {"value": shown, "shown": measure(facts[path], row["unit"]), "period": row.get("period"),
+                           "unit": METRIC_UNITS[name][1], "path": path}
+    return found
+
+
+def recent_suggestions(fields: dict[str, str | None], recent: dict[str, dict]) -> list[str]:
+    """Figures written as TTM or of the latest quarters that differ from the provided ones. Never a reason to fail."""
+    found = []
+    for field, text in fields.items():
+        claims = [(m[1], m[2], m[3], m) for m in METRIC_CLAIM.finditer(text or "") if is_recent(text, m)]
+        for m in RECENT_FIGURE.finditer(text or ""):  # "PER은 연간 10배, TTM 9배": the name came earlier.
+            names = METRIC_WORD.findall(re.split(r"[.!?](?!\d)", text[:m.start()])[-1])
+            if names:
+                claims.append((names[-1], m[1], m[2], m))
+        for name, number, unit, match in claims:
+            metric = recent.get(name)
+            if (not metric or (unit and unit != metric["unit"])
+                    or other_metric_context(text, match, metric["period"], recent=True)
+                    or agrees(Decimal(number.replace(",", "")), metric["value"], text[match.end():])):
+                continue
+            found.append(f"{field}의 {RECENT_LABELS[name]} {number}{unit or ''}: 원본 자료의 값 {metric['shown']}({metric['period']})로 고치고 "
+                         f"{metric['path']}를 근거로 인용한다. 추정·가정·과거·다른 기업의 값이면 그 뜻이 드러나게 쓴다.")
+    return found
 
 
 def metric_mismatches(field: str, text: str, metrics: list[dict], company: str = "") -> list[tuple[bool, str]]:
@@ -563,18 +636,12 @@ def metric_mismatches(field: str, text: str, metrics: list[dict], company: str =
         metric = next((m for m in metrics if m.get("name") == name), None)
         if not metric or metric.get("value") is None:
             continue
-        if other_metric_context(text, match, metric.get("period")):
+        if is_recent(text, match) or other_metric_context(text, match, metric.get("period")):
             continue
         value = Decimal(number.replace(",", ""))
         expected = Decimal(str(metric["value"]))
-        comparison = re.match(r"\s*(미만|이하|이상|초과)", text[match.end():])
-        if comparison:
-            agrees = {"미만": expected < value, "이하": expected <= value,
-                      "이상": expected >= value, "초과": expected > value}[comparison[1]]
-        else:
-            agrees = abs(value - expected) <= Decimal("0.5").scaleb(value.as_tuple().exponent)
         tags = [f"[{company}{item}]" for item in metric.get("evidenceIds", [])]
-        if (unit and unit != metric["unit"]) or not agrees:
+        if (unit and unit != metric["unit"]) or not agrees(value, expected, text[match.end():]):
             found.append((True, f"{field}의 {name} {match[2]}{unit or ''}: 현재 값이면 확정값 {expected}{metric['unit']}로 고친다. "
                                 "가정·과거·다른 기업의 값이면 계산은 남기고 그 뜻이 드러나게 쓴다."))
         elif not field.endswith("shareSummary") and not any(tag in text for tag in tags):
@@ -901,13 +968,14 @@ def closest_passage(item: dict, facts: dict) -> str:
     return ("" if whole.startswith(best) else "…") + best + ("" if whole.endswith(best) else "…")
 
 
-def small_suggestions(document: dict, metrics: list[dict], metric_paths: dict[str, str]) -> list[str]:
+def small_suggestions(document: dict, metrics: list[dict], metric_paths: dict[str, str],
+                      recent: dict[str, dict]) -> list[str]:
     """Worth a repair call, but not a reason to fail the company."""
     # The evaluation service recomputes a common metric only where its own evidence ID is cited.
     restated = [f"근거 {item['id']}이 확정 지표 {name}를 다시 적었다. 그 값과 경로를 빼고 본문에서 [{METRIC_EVIDENCE[name]}]로 인용한다."
                 for item in document["evidence"] for name, path in metric_paths.items() if path in item["paths"]]
     texts = small_texts(document)
-    return restated + wording_suggestions(texts) + metric_suggestions(texts, metrics)
+    return restated + wording_suggestions(texts) + metric_suggestions(texts, metrics) + recent_suggestions(texts, recent)
 
 
 def evaluate_small(payload: dict, conversation: Conversation) -> dict:
@@ -926,6 +994,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         facts, origins = citable_facts(snapshot, meta["asOf"])
         facts, missing = split_valueless_rows(facts)
         metrics, metric_paths = common_metrics(snapshot, facts)
+        recent = recent_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
         scope_note = cash_flow_scope_note(snapshot, facts)
         context = reference_context(snapshot, cutoff)
@@ -979,7 +1048,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         for item in misquoted(document):
             problems.append(f"근거 {item['id']}가 원문과 다르다. 발췌와 그에 의존한 주장·판정을 함께 고친다."
                             + (" 표의 행이나 칸을 건너뛴 자리에 …를 넣는다." if "|" in item["excerpt"] else ""))
-        return document, problems, small_suggestions(document, metrics, metric_paths)
+        return document, problems, small_suggestions(document, metrics, metric_paths, recent)
 
     def review(answer, document, problems):
         # Passage candidates are for review only. Never expose them in a failure message or patch a final claim.

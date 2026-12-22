@@ -1133,6 +1133,77 @@ class SmallInputContextTests(unittest.TestCase):
                     evaluation.evaluate("small", request)
                 self.assertEqual(caught.exception.code, "VERIFICATION_FAILED")
                 self.assertIn(path, str(caught.exception))
+    def recent_draft(self, text, field="priceRationale"):
+        draft = small_draft()
+        draft["valuation"][field] = f"{text} [E01] [E11]"
+        return draft
+
+    def recent_request(self):
+        """192080의 값에서 필요한 것만 줄였다: 연간 PER 10.16배, 최근 4분기 PER 9.18배."""
+        request = small_request()
+        valuation = request["snapshot"]["sections"]["valuation"]
+        for row, value in zip(valuation["annualMetrics"], (10.162912, 1.124866, 0.113286)):
+            row["value"] = value
+        valuation["screeningMetrics"] = [
+            {"name": name, "value": value, "unit": unit, "period": period, "periodType": kind, "scope": "연결 지배주주"}
+            for name, value, unit, period, kind in (
+                ("PER", 9.176759, "MULTIPLE", "2025Q4~2026Q3", "TTM"), ("PBR", 1.096044, "MULTIPLE", "2026Q3", "QUARTER"),
+                ("ROE", 0.119437, "RATIO", "2025Q4~2026Q3", "TTM"), ("ROE_5Y_AVG", 0.082956, "RATIO", "FY2021~FY2025", "FY_AVG"))]
+        request["snapshot"]["fieldSources"]["/sections/valuation/screeningMetrics"] = ["S1", "S2"]
+        return request
+
+    def notes(self, text, request=None):
+        """The repair reasons sent with the first review of a draft that says ``text``."""
+        good = self.recent_draft("PER은 10.16배다.")
+        with gms(self.recent_draft(text), good, good) as model:
+            evaluation.evaluate("small", request or self.recent_request())
+        return model.sent[1]["input"].partition("# 검증 실패 사유")[2]
+
+    def test_right_recent_figures_pass_next_to_the_annual_ones(self):
+        for text in ("연간 PER은 10.16배, TTM PER은 9.18배다.", "PER은 연간 10.16배, TTM 9.18배다.", "연간 PER 10.16배(TTM 9.18배)다.",
+                     "연간 PER 10.16배와 최근 4분기 PER 9.2배가 함께 낮다.", "TTM PER 9.18배는 연간 PER 10.16배보다 낮다.",
+                     "PER(TTM) 9.18배", "PER 9.18배(TTM)", "PER 9.18배(최근 4분기 기준)", "TTM 기준 현재 PER은 9.18배다.",
+                     "PER은 최근 4분기 기준 9.18배다.", "최근 4분기 순이익 기준 ROE 11.94%", "최근 분기 말 PBR 1.10배", "TTM PER은 10배 미만이다."):
+            with self.subTest(text=text):
+                self.assertEqual(self.notes(text), "")
+
+    def test_wrong_recent_figures_are_sent_back_with_the_provided_value(self):
+        for text, name, value in (
+                ("연간 PER은 10.16배, TTM PER은 8.1배다.", "PER", "9.18배"), ("PER은 연간 10.16배, TTM 8.1배다.", "PER", "9.18배"),
+                ("연간 PER 10.16배(TTM 8.1배)다.", "PER", "9.18배"), ("TTM PER은 10.16배다.", "PER", "9.18배"),
+                ("PER(TTM) 8.1배", "PER", "9.18배"), ("PER 8.1배(TTM)", "PER", "9.18배"), ("TTM 기준 현재 PER은 8.1배다.", "PER", "9.18배"),
+                ("최근 네 분기 PER 8.1배", "PER", "9.18배"), ("최근 4분기 순이익 기준 ROE 15%", "ROE", "11.94%"),
+                ("최근 분기 말 PBR 0.9배", "PBR", "1.1배"), ("TTM PER은 9배 미만이다.", "PER", "9.18배"),
+                ("추정 PER 7배와 달리 TTM PER은 8.1배다.", "PER", "9.18배")):
+            with self.subTest(text=text):
+                notes = self.notes(text)
+                self.assertIn(f"priceRationale의 최근 {'분기 말' if name == 'PBR' else '4분기'} {name}", notes)
+                self.assertIn(value, notes)
+                self.assertEqual(notes.count("\n- "), 1)
+
+    def test_a_wrong_recent_figure_does_not_fail_the_company(self):
+        draft = self.recent_draft("TTM PER은 8.1배다.")
+        with gms(draft, draft, draft) as model:
+            evaluation.evaluate("small", self.recent_request())
+        self.assertIn("최근 4분기 PER", model.sent[2]["input"].split("# 검증 실패 사유")[1])
+
+    def test_estimates_assumptions_past_and_peer_figures_are_not_compared(self):
+        for text in ("이익이 30% 줄면 TTM PER은 13.1배가 된다.", "추정 TTM PER은 8배다.", "TTM 추정 PER은 8배다.", "과거 TTM PER은 15배였다.",
+                     "전년 TTM ROE 8%에서 올랐다.", "2024년 말 TTM PER은 15배였다.", "2026Q2 기준 최근 4분기 PER은 12배였다.",
+                     "경쟁사 TTM PER은 20배다.", "업종 평균 TTM PER은 20배다.", "TTM PER 15배 초과 시 철회한다.",
+                     "최근 4분기 순이익이 늘어 PER은 10.16배다.", "TTM 영업이익률은 12%다.", "PER은 10.16배이고 TTM 영업이익은 30% 늘었다.",
+                     "ROE는 연간 11.33%이고 TTM 8% 감소를 가정하지 않았다."):
+            with self.subTest(text=text):
+                self.assertEqual(self.notes(text), "")
+
+    def test_recent_figures_without_a_usable_value_are_left_alone(self):
+        missing, late, old = self.recent_request(), self.recent_request(), self.recent_request()
+        missing["snapshot"]["sections"]["valuation"]["screeningMetrics"][0].update(value=None, reason="적자")
+        late["snapshot"]["fieldSources"]["/sections/valuation/screeningMetrics"] = ["S8"]
+        del old["snapshot"]["sections"]["valuation"]["screeningMetrics"]
+        for name, request in (("missing", missing), ("late", late), ("old", old)):
+            with self.subTest(case=name):
+                self.assertEqual(self.notes("TTM PER은 8.1배다.", request), "")
 
 
 class EngineTests(unittest.TestCase):
