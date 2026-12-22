@@ -845,6 +845,16 @@ DECREASE = re.compile(r"적자|손실|감소|하락|축소|유출|낮|줄")
 SCALES = {"조": 10**12, "억": 10**8, "만": 10**4, "": 1}
 
 
+def written_size(number: str) -> tuple[Decimal, Decimal]:
+    """A written number and the size of its last digit: 1조 2,345억 is 1234500000000 and 100000000."""
+    shown, step = Decimal(0), Decimal(1)
+    for digits, scale in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*([조억만]?)", number):
+        value = Decimal(digits.replace(",", ""))
+        shown += value * SCALES[scale]
+        step = Decimal(1).scaleb(value.as_tuple().exponent) * SCALES[scale]
+    return shown, step
+
+
 def unsupported_figures(item: dict, facts: dict) -> list[str]:
     """Numbers in the model's own wording that none of the evidence's source values gives."""
     values = [facts.get(path) for path in item["paths"]]
@@ -853,11 +863,7 @@ def unsupported_figures(item: dict, facts: dict) -> list[str]:
                for number in re.findall(r"\d[\d,]*(?:\.\d+)?", value)}
     text, found = PERIOD_WORDS.sub(" ", item["excerpt"]), []
     for match in FIGURE.finditer(text):
-        shown, step = Decimal(0), Decimal(1)
-        for number, scale in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*([조억만]?)", match["number"]):
-            digits = Decimal(number.replace(",", ""))
-            shown += digits * SCALES[scale]
-            step = Decimal(1).scaleb(digits.as_tuple().exponent) * SCALES[scale]
+        shown, step = written_size(match["number"])
         if match["number"].replace(",", "").strip() in written:
             continue
         factor = 100 if match["percent"] else 1
@@ -867,6 +873,56 @@ def unsupported_figures(item: dict, facts: dict) -> list[str]:
         if not signs:
             found.append(match[0].strip())
     return found
+
+
+AMOUNT = re.compile(r"(?:\d[\d,]*(?:\.\d+)?\s*조\s*)?\d[\d,]*(?:\.\d+)?\s*억\s*원")
+CALCULATED = re.compile(r"더하|더한|합하|합한|합계|빼|뺀|차감|차액|차이|÷|나누|나눈|가정")
+
+
+def source_amounts(paths: list[str], facts: dict) -> list[Decimal]:
+    """Every amount in won the source values may stand for. A table does not say which of its numbers are in which unit."""
+    found = []
+    for value in (facts.get(path) for path in paths):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            found.append(abs(Decimal(str(value))))
+        elif isinstance(value, str):
+            found += [written_size(match[0])[0] for match in AMOUNT.finditer(value)]
+            found += [Decimal(number.replace(",", "")) * unit for number in re.findall(r"\d[\d,]*(?:\.\d+)?", value)
+                      for unit in (1, 10**3, 10**6, 10**8)]
+    return found
+
+
+def citation_suggestions(document: dict, facts: dict, inputs: dict[str, list[str]]) -> list[str]:
+    """Amounts whose citation does not hold them although the snapshot does, so the citation is the likely mistake.
+
+    An amount found nowhere may be calculated, and a sentence that calculates may meet another value by chance.
+    """
+    paths = {**inputs, **{item["id"]: item["paths"] for item in document["evidence"]}}
+    amounts = {item: source_amounts(listed, facts) for item, listed in paths.items()}
+    figures = {path: abs(Decimal(value)) for path, value in facts.items() if type(value) is int
+               and (path in MARKET_FIELDS or path.rpartition("/")[2] in (*FINANCIAL_FIELDS, "value", "total"))}
+    found = {}
+    for field, text in small_texts(document).items():
+        for claim, tags in re.findall(r"((?:(?!\[E\d+\])[^\n])+)((?:\[E\d+\]\s*)+)", text or ""):
+            cited = citations(tags)
+            if CALCULATED.search(claim) or any(item not in amounts for item in cited):
+                continue
+            for match in AMOUNT.finditer(claim):
+                shown, step = written_size(match[0])
+
+                def holds(values):
+                    return any(-step / 2 <= value - shown < step for value in values)  # Rounded or cut off.
+
+                if step > 10**8 or holds(value for item in cited for value in amounts[item]):
+                    continue
+                others = [item for item, values in amounts.items() if holds(values)]
+                sources = [path for path, value in figures.items() if holds([value])]
+                hint = (f"같은 값이 있는 근거는 {' '.join(f'[{item}]' for item in others[:3])}이다." if others else
+                        f"원본의 {', '.join(sources[:3])}에 같은 값이 있다." if sources else None)
+                if hint:
+                    found.setdefault((field, hint), {})[match[0]] = None
+    return [f"{field}의 {', '.join(shown)}이 바로 뒤에 인용한 근거에 없다. {hint} 뜻과 기간이 맞는 근거로 고치거나 새로 만든다."
+            for (field, hint), shown in found.items()]
 
 
 def applicable_conditions(conditions: list[dict], company_id: str) -> list[dict]:
@@ -1024,13 +1080,14 @@ def closest_passage(item: dict, facts: dict) -> str:
 
 
 def small_suggestions(document: dict, metrics: list[dict], metric_paths: dict[str, str],
-                      recent: dict[str, dict]) -> list[str]:
+                      recent: dict[str, dict], facts: dict, inputs: dict[str, list[str]]) -> list[str]:
     """Worth a repair call, but not a reason to fail the company."""
     # The evaluation service recomputes a common metric only where its own evidence ID is cited.
     restated = [f"근거 {item['id']}이 확정 지표 {name}를 다시 적었다. 그 값과 경로를 빼고 본문에서 [{METRIC_EVIDENCE[name]}]로 인용한다."
                 for item in document["evidence"] for name, path in metric_paths.items() if path in item["paths"]]
     texts = small_texts(document)
-    return restated + wording_suggestions(texts) + metric_suggestions(texts, metrics, recent=recent) + recent_suggestions(texts, recent)
+    return (restated + citation_suggestions(document, facts, inputs) + wording_suggestions(texts)
+            + metric_suggestions(texts, metrics, recent=recent) + recent_suggestions(texts, recent))
 
 
 def evaluate_small(payload: dict, conversation: Conversation) -> dict:
@@ -1052,6 +1109,8 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         recent = recent_metrics(snapshot, facts)
         reports = excerpt_reports(facts, origins, sources)
         scope_note = cash_flow_scope_note(snapshot, facts)
+        inputs = {METRIC_EVIDENCE[m["name"]]: (metric_inputs(m, snapshot, facts, facts[path]) or ("", []))[1]
+                  for m in metrics if (path := metric_paths.get(m["name"]))}
         context = reference_context(snapshot, facts, cutoff, payload.get("screeningContext"))
     except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise JobFailure("INPUT_INVALID", f"스냅샷의 구조가 계약과 다릅니다: {type(exc).__name__}") from None
@@ -1105,7 +1164,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
         for item in misquoted(document):
             problems.append(f"근거 {item['id']}가 원문과 다르다. 발췌와 그에 의존한 주장·판정을 함께 고친다."
                             + (" 표의 행이나 칸을 건너뛴 자리에 …를 넣는다." if "|" in item["excerpt"] else ""))
-        return document, problems, small_suggestions(document, metrics, metric_paths, recent)
+        return document, problems, small_suggestions(document, metrics, metric_paths, recent, facts, inputs)
 
     def review(answer, document, problems):
         # Passage candidates are for review only. Never expose them in a failure message or patch a final claim.
@@ -1131,9 +1190,9 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
     cited = []
     for m in metrics:
         if path := metric_paths.get(m["name"]):
-            formula, inputs = metric_inputs(m, snapshot, facts, facts[path]) or (m["method"], [])
+            formula, amounts = metric_inputs(m, snapshot, facts, facts[path]) or (m["method"], [])
             scope = f" ({m['scope']})" if m["scope"] else ""
-            cited.append({"id": METRIC_EVIDENCE[m["name"]], "paths": [path, *inputs], "periodUnit": f"{m['period']} · {m['unit']}",
+            cited.append({"id": METRIC_EVIDENCE[m["name"]], "paths": [path, *amounts], "periodUnit": f"{m['period']} · {m['unit']}",
                           "excerpt": f"{m['name']} {m['value']}{m['unit']} = {formula}{scope}"})
     evidence = []
     for item in cited + document["evidence"]:
