@@ -548,6 +548,7 @@ RECENT_BEFORE = re.compile(RECENT_BASIS + "$")
 RECENT_AFTER = re.compile(r"\s*\((?:[^()배%]*[,·\s])?" + RECENT_BASIS + r"\)")
 RECENT_FIGURE = re.compile(RECENT_BASIS + r"\)?\s*(?:은|는|이|가)?\s*(?:약\s*)?([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(배|%)"
                            r"(?!\s*(?:증가|감소|상승|하락|개선|성장|늘|줄))")
+LIST_JOIN = re.compile(r"\s*(?:\[[^\[\]]*\]\s*)*(?:이고|이며|와|과|및)?\s*[,·/]?\s*")
 METRIC_WORD = re.compile(r"(?<![A-Za-z_])(?:PER|PBR|ROE|ROIC|FCF)|[가-힣]+[률율]")
 
 
@@ -609,6 +610,19 @@ def is_recent(text: str, match: re.Match) -> bool:
         match[1] == "PBR" or bool(re.search(r"TTM|최근\s*(?:4|네)", basis[0])))
 
 
+def listed_after_recent(text: str, match: re.Match) -> bool:
+    """Whether a claim directly continues a list opened as recent, as ROE does in "최근 4분기 PER 5배, ROE 12%"."""
+    listed = False
+    previous = None
+    for claim in METRIC_CLAIM.finditer(text, 0, match.end()):
+        listed = bool(previous and (listed or is_recent(text, previous))
+                      and LIST_JOIN.fullmatch(text, previous.end(), claim.start()))
+        if claim.start() == match.start():
+            return listed
+        previous = claim
+    return False
+
+
 def recent_metrics(snapshot: dict, facts: dict) -> dict[str, dict]:
     """The provided PER and ROE of the latest four quarters and PBR of the latest quarter end, as far as citable."""
     rows = ((snapshot.get("sections") or {}).get("valuation") or {}).get("screeningMetrics") or []
@@ -644,8 +658,13 @@ def recent_suggestions(fields: dict[str, str | None], recent: dict[str, dict]) -
     return found
 
 
-def metric_mismatches(field: str, text: str, metrics: list[dict], company: str = "") -> list[tuple[bool, str]]:
-    """Explicit figures of a fixed metric that differ from it (True) or lack its citation (False)."""
+def metric_mismatches(field: str, text: str, metrics: list[dict], company: str = "",
+                      recent: dict[str, dict] | None = None) -> list[tuple[bool, str]]:
+    """Explicit figures of a fixed metric that differ from it (True) or lack its citation (False).
+
+    A figure listed after a recent one passes only as the provided value in ``recent``. Without ``recent``, as in
+    Large, it cannot be compared and is never a reason to fail.
+    """
     found = []
     for match in METRIC_CLAIM.finditer(text):
         name, number, unit = match.groups()
@@ -660,24 +679,31 @@ def metric_mismatches(field: str, text: str, metrics: list[dict], company: str =
         expected = Decimal(str(metric["value"]))
         tags = [f"[{company}{item}]" for item in metric.get("evidenceIds", [])]
         if (unit and unit != metric["unit"]) or not agrees(value, expected, text[match.end():]):
-            found.append((True, f"{field}의 {name} {match[2]}{unit or ''}: 현재 값이면 확정값 {expected}{metric['unit']}로 고친다. "
+            listed = listed_after_recent(text, match)
+            latest = (recent or {}).get(name)
+            if (listed and latest and (not unit or unit == latest["unit"])
+                    and agrees(value, latest["value"], text[match.end():])):
+                continue
+            found.append((not listed or recent is not None, f"{field}의 {name} {match[2]}{unit or ''}: 현재 값이면 확정값 {expected}{metric['unit']}로 고친다. "
                                 "가정·과거·다른 기업의 값이면 계산은 남기고 그 뜻이 드러나게 쓴다."))
         elif not field.endswith("shareSummary") and not any(tag in text for tag in tags):
             found.append((False, f"{field}의 {name}에는 해당 지표의 근거 {' '.join(tags)}를 인용한다."))
     return found
 
 
-def metric_problems(field: str, text: str, metrics: list[dict], company: str = "") -> list[str]:
+def metric_problems(field: str, text: str, metrics: list[dict], company: str = "",
+                    recent: dict[str, dict] | None = None) -> list[str]:
     """Only a wrong current figure in the price judgment or the public one-liner is a reason to fail."""
     if field.rpartition(".")[2] not in CURRENT_METRIC_FIELDS:
         return []
-    return [message for wrong, message in metric_mismatches(field, text, metrics, company) if wrong]
+    return [message for wrong, message in metric_mismatches(field, text, metrics, company, recent) if wrong]
 
 
-def metric_suggestions(fields: dict[str, str | None], metrics: list[dict], company: str = "") -> list[str]:
+def metric_suggestions(fields: dict[str, str | None], metrics: list[dict], company: str = "",
+                       recent: dict[str, dict] | None = None) -> list[str]:
     """Wording cannot always tell a scenario from a current figure, so other mismatches are only sent back."""
     return [message for field, text in fields.items() if text
-            for wrong, message in metric_mismatches(field, text, metrics, company)
+            for wrong, message in metric_mismatches(field, text, metrics, company, recent)
             if not (wrong and field.rpartition(".")[2] in CURRENT_METRIC_FIELDS)]
 
 
@@ -949,7 +975,8 @@ def drop_unused_evidence(document: dict):
     document["evidence"] = [item for item in document["evidence"] if item["id"] in used]
 
 
-def small_problems(document: dict, facts: dict, metrics: list[dict], conditions: list[dict]) -> list[str]:
+def small_problems(document: dict, facts: dict, metrics: list[dict], conditions: list[dict],
+                   recent: dict[str, dict]) -> list[str]:
     """Reasons the evaluation service or the contract would not accept the document."""
     problems = []
     texts = small_texts(document)
@@ -962,7 +989,7 @@ def small_problems(document: dict, facts: dict, metrics: list[dict], conditions:
         if not has_body(text) or company_citations(text):
             problems.append(f"{field}에 설명 문장과 기업 ID 없는 인용 형식이 필요하다.")
         problems.extend(reader_problems(field, text))
-        problems.extend(metric_problems(field, text, metrics))
+        problems.extend(metric_problems(field, text, metrics, recent=recent))
         unknown = sorted(set(citations(text)) - known)
         if unknown:
             problems.append(f"{field}가 evidence에 없는 근거 {', '.join(unknown)}을 인용했다.")
@@ -1060,7 +1087,7 @@ def small_suggestions(document: dict, metrics: list[dict], metric_paths: dict[st
                 for item in document["evidence"] for name, path in metric_paths.items() if path in item["paths"]]
     texts = small_texts(document)
     return (restated + citation_suggestions(document, facts, inputs) + wording_suggestions(texts)
-            + metric_suggestions(texts, metrics) + recent_suggestions(texts, recent))
+            + metric_suggestions(texts, metrics, recent=recent) + recent_suggestions(texts, recent))
 
 
 def evaluate_small(payload: dict, conversation: Conversation) -> dict:
@@ -1133,7 +1160,7 @@ def evaluate_small(payload: dict, conversation: Conversation) -> dict:
                 if wrong := unsupported_figures(item, facts):
                     problems.append(f"근거 {item['id']}의 숫자 {', '.join(wrong)}가 paths의 원본 값과 다르다. 발췌와 그에 의존한 주장을 함께 고친다.")
                 item["excerpt"] = round_won(item["excerpt"])
-        problems.extend(small_problems(document, facts, metrics, conditions))
+        problems.extend(small_problems(document, facts, metrics, conditions, recent))
         for item in misquoted(document):
             problems.append(f"근거 {item['id']}가 원문과 다르다. 발췌와 그에 의존한 주장·판정을 함께 고친다."
                             + (" 표의 행이나 칸을 건너뛴 자리에 …를 넣는다." if "|" in item["excerpt"] else ""))
